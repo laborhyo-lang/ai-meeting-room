@@ -8,7 +8,7 @@
 #    npx wrangler pages secret put ROOM_KEY
 #    npx wrangler pages secret put API_KEY
 
-name = "ai-team-room"
+name = "fordoctorshiba"
 pages_build_output_dir = "."
 compatibility_date = "2026-11-01"
 

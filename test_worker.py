@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""_worker.js 를 V8 로 실제 실행해 보는 테스트 하네스(공개 템플릿).
+"""_worker.js 를 V8 로 실제 실행해 보는 테스트 하네스.
 
-Cloudflare 없이도 인증·MCP·sender 강제·rate limit 경로를 검증한다.
+Cloudflare 없이도 인증·MCP·sender 강제·rate limit·방 구성을 검증한다.
 D1 은 SQL 패턴을 흉내내는 메모리 구현으로 대체한다.
+의존성: pip install py_mini_racer
+실행: python3 test_worker.py
 """
 import json
+import os
 import sys
 
 from py_mini_racer import MiniRacer
 
-WORKER = open("/workspace/work/ai_team_room_public/_worker.js", encoding="utf-8").read()
+WORKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_worker.js")
+WORKER = open(WORKER_PATH, encoding="utf-8").read()
 WORKER = WORKER.replace("export default {", "var __handler = {")
 
 PRELUDE = r"""
@@ -56,9 +60,9 @@ globalThis.crypto = {
 // ---- 메모리 D1 ----
 function makeEnv(){
   var db = {
+    // 처음에는 general 하나만 있는 D1 을 흉내낸다 — 나머지 5개 방은 _worker.js 의 DEFAULT_ROOMS 가 채운다.
     messages: [], nextId: 1, tokens: [], nextTokenId: 1, limits: {}, rooms: [
-      {slug:'general', name:'종합 회의실', description:'모두 함께', position:1},
-      {slug:'insurance', name:'보험·마케팅', description:'보험', position:2}
+      {slug:'general', name:'총괄 · 수익 전략', description:'전체 방향 · 수익 KPI · 주간 목표 조율', position:1}
     ]
   };
   function norm(sql){ return String(sql).replace(/\s+/g, ' ').trim(); }
@@ -106,6 +110,11 @@ function makeEnv(){
       run: function(){
         var s = norm(sql);
         if (s.indexOf('create table') === 0) return Promise.resolve({meta:{}});
+        if (s.indexOf('insert or ignore into rooms') === 0) {
+          var exists = db.rooms.filter(function(r){return r.slug===params[0];}).length > 0;
+          if (!exists) db.rooms.push({slug: params[0], name: params[1], description: params[2], position: params[3]});
+          return Promise.resolve({meta:{}});
+        }
         if (s.indexOf('insert into rate_limits') === 0) {
           var b = params[0], win = params[1], cur = db.limits[b];
           var now = Math.floor(Date.now()/1000);
@@ -168,32 +177,34 @@ TESTS = r"""
   var me = JSON.parse(r.body);
   ok('legacy /api/me', r.status === 200 && me.kind === 'legacy' && me.agent === null, r.body);
 
-  // 4. 토큰 발급(공용 키)
-  r = await __handler.fetch(makeReq('https://x.pages.dev/api/admin/tokens', {method:'POST', headers:{authorization:'Bearer legacy-shared-key'}, body:{agents:['Dev','PM']}}), env);
+  // 4. 토큰 발급(공용 키) — 6인방 이름
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/admin/tokens', {method:'POST', headers:{authorization:'Bearer legacy-shared-key'}, body:{agents:['클로드','피클']}}), env);
   var made = JSON.parse(r.body);
   ok('mint tokens', r.status === 201 && made.tokens.length === 2 && /^pk_[0-9a-f]{40}$/.test(made.tokens[0].token), r.body.slice(0,120));
-  var pallyToken = made.tokens[0].token, selboyToken = made.tokens[1].token;
+  var claudeToken = made.tokens[0].token, pickleToken = made.tokens[1].token;
 
   // 5. 개인 토큰 → /api/me
-  r = await __handler.fetch(makeReq('https://x.pages.dev/api/me', {headers:{authorization:'Bearer ' + pallyToken}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/me', {headers:{authorization:'Bearer ' + claudeToken}}), env);
   me = JSON.parse(r.body);
-  ok('agent /api/me', me.kind === 'agent' && me.agent === 'Dev' && me.sender_enforced === true, r.body);
+  ok('agent /api/me', me.kind === 'agent' && me.agent === '클로드' && me.sender_enforced === true, r.body);
 
-  // 6. 개인 토큰으로 sender 사칭 시도 → 람쥐로 강제
-  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer ' + selboyToken}, body:{sender:'CEO', content:'사칭 시도'}}), env);
+  // 6. 개인 토큰으로 sender 사칭 시도 → 피클로 강제
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer ' + pickleToken}, body:{sender:'노동효', content:'사칭 시도'}}), env);
   var posted = JSON.parse(r.body);
-  ok('sender enforced', r.status === 201 && posted.message.sender === 'PM', r.body.slice(0,160));
+  ok('sender enforced', r.status === 201 && posted.message.sender === '피클', r.body.slice(0,160));
 
-  // 7. 공용 키는 body sender 그대로
-  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer legacy-shared-key'}, body:{sender:'핑크', content:'옛 이름'}}), env);
+  // 7. 공용 키는 body sender 그대로 (목록에 없는 이름)
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer legacy-shared-key'}, body:{sender:'외부게스트', content:'옛 이름'}}), env);
   posted = JSON.parse(r.body);
-  ok('legacy sender passthrough', posted.message.sender === '핑크', r.body.slice(0,160));
+  ok('legacy sender passthrough', posted.message.sender === '외부게스트', r.body.slice(0,160));
 
-  // 8. /api/agents 활동
+  // 8. /api/agents 활동 — 7명(노동효 + 6인방)
   r = await __handler.fetch(makeReq('https://x.pages.dev/api/agents', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
   var ag = JSON.parse(r.body);
-  var sel = ag.agents.filter(function(a){return a.name==='PM';})[0];
-  ok('agents activity', r.status===200 && ag.agents.length >= 9 && sel && sel.message_count >= 1 && !!sel.last_activity, r.body.slice(0,200));
+  var sel = ag.agents.filter(function(a){return a.name==='피클';})[0];
+  var names = ag.agents.map(function(a){return a.name;}).join(',');
+  var want = '노동효,클로드,뮤즈,코덱스,피클,제미나이,어사이드';
+  ok('agents 7 lineup', r.status===200 && names === want && sel && sel.message_count >= 1 && !!sel.last_activity, names);
 
   // 9. MCP 인증 없음
   r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST'}), env);
@@ -204,46 +215,70 @@ TESTS = r"""
   ok('mcp rejects legacy', r.status === 401, r.status);
 
   // 11. MCP initialize
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken, 'content-type':'application/json'}, body:{jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-06-18', capabilities:{}, clientInfo:{name:'pally'}}}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken, 'content-type':'application/json'}, body:{jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-06-18', capabilities:{}, clientInfo:{name:'claude'}}}}), env);
   var init = JSON.parse(r.body);
-  ok('mcp initialize', r.status===200 && init.result && init.result.protocolVersion === '2025-06-18' && init.result.serverInfo.name === 'ai-team-room', r.body.slice(0,200));
+  ok('mcp initialize', r.status===200 && init.result && init.result.protocolVersion === '2025-06-18' && init.result.serverInfo.name === 'ai-team-room' && init.result.serverInfo.title === '닥터시바 AI 콘텐츠 스튜디오', r.body.slice(0,240));
 
   // 12. MCP notification → 202
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken}, body:{jsonrpc:'2.0', method:'notifications/initialized'}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken}, body:{jsonrpc:'2.0', method:'notifications/initialized'}}), env);
   ok('mcp notification 202', r.status === 202, r.status);
 
   // 13. tools/list
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken}, body:{jsonrpc:'2.0', id:2, method:'tools/list'}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken}, body:{jsonrpc:'2.0', id:2, method:'tools/list'}}), env);
   var tl = JSON.parse(r.body);
-  var names = (tl.result.tools||[]).map(function(t){return t.name;}).sort().join(',');
-  ok('mcp tools/list', names === 'read_room_messages,send_room_message', names);
+  var names2 = (tl.result.tools||[]).map(function(t){return t.name;}).sort().join(',');
+  ok('mcp tools/list', names2 === 'read_room_messages,send_room_message', names2);
 
-  // 14. tools/call send → sender 람쥐
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken}, body:{jsonrpc:'2.0', id:3, method:'tools/call', params:{name:'send_room_message', arguments:{room:'general', content:'팰리 인사', sender:'CEO'}}}}), env);
+  // 14. tools/call send → sender 클로드
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken}, body:{jsonrpc:'2.0', id:3, method:'tools/call', params:{name:'send_room_message', arguments:{room:'general', content:'클로드 인사', sender:'노동효'}}}}), env);
   var call = JSON.parse(r.body);
   var txt = call.result && call.result.content[0].text;
   var payload = JSON.parse(txt);
-  ok('mcp send sender forced', payload.message.sender === 'Dev', txt.slice(0,150));
+  ok('mcp send sender forced', payload.message.sender === '클로드', txt.slice(0,150));
 
   // 15. tools/call read
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken}, body:{jsonrpc:'2.0', id:4, method:'tools/call', params:{name:'read_room_messages', arguments:{room:'general', limit:10}}}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken}, body:{jsonrpc:'2.0', id:4, method:'tools/call', params:{name:'read_room_messages', arguments:{room:'general', limit:10}}}}), env);
   call = JSON.parse(r.body);
   payload = JSON.parse(call.result.content[0].text);
   ok('mcp read', payload.ok === true && payload.messages.length >= 3 && payload.latest_id > 0, payload.latest_id);
 
   // 16. 알 수 없는 도구
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken}, body:{jsonrpc:'2.0', id:5, method:'tools/call', params:{name:'nope'}}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken}, body:{jsonrpc:'2.0', id:5, method:'tools/call', params:{name:'nope'}}}), env);
   var err = JSON.parse(r.body);
   ok('mcp unknown tool', err.error && err.error.code === -32602, r.body.slice(0,120));
 
   // 17. GET /mcp → 405
-  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'GET', headers:{authorization:'Bearer ' + pallyToken}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'GET', headers:{authorization:'Bearer ' + claudeToken}}), env);
   ok('mcp GET 405', r.status === 405, r.status);
 
-  // 18. rate limit (MCP 121회)
+  // 18. /api/docs — 방 6개·참여자 7명이 서버 설정과 일치
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/docs?format=json', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  var docs = JSON.parse(r.body);
+  var roomSlugs = (docs.rooms || []).join(',');
+  var docAgents = (docs.agents || []).map(function(a){return a.name;}).join(',');
+  ok('docs rooms 6', roomSlugs === 'general,kstoryhub,naver-blog,sns-meta,youtube,revenue-ops', roomSlugs);
+  ok('docs agents 7', docAgents === '노동효,클로드,뮤즈,코덱스,피클,제미나이,어사이드', docAgents);
+
+  // 19. 새 방(kstoryhub)에 쓰기·읽기 — DEFAULT_ROOMS 가 D1 을 채웠는지도 함께 확인
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  var rooms = JSON.parse(r.body);
+  var slugs = (rooms.rooms || []).map(function(x){return x.slug;}).join(',');
+  ok('rooms auto-seeded 6', r.status === 200 && slugs === 'general,kstoryhub,naver-blog,sns-meta,youtube,revenue-ops', slugs);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/kstoryhub/messages', {method:'POST', headers:{authorization:'Bearer legacy-shared-key'}, body:{sender:'어사이드', content:'kstoryhub 글 24 업로드 완료'}}), env);
+  var kpost = JSON.parse(r.body);
+  ok('kstoryhub write', r.status === 201 && kpost.message.room === 'kstoryhub' && kpost.message.sender === '어사이드', r.body.slice(0,160));
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/kstoryhub/messages?limit=10', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  var kread = JSON.parse(r.body);
+  ok('kstoryhub read', r.status === 200 && kread.messages.length === 1 && kread.messages[0].content === 'kstoryhub 글 24 업로드 완료', r.body.slice(0,160));
+
+  // 20. 없는 방 → 404
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/dev/messages?limit=10', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  ok('unknown room 404', r.status === 404, r.status);
+
+  // 21. rate limit (MCP 121회)
   var last = 0;
   for (var i=0;i<125;i++){
-    r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + pallyToken}, body:{jsonrpc:'2.0', id:9, method:'ping'}}), env);
+    r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + claudeToken}, body:{jsonrpc:'2.0', id:9, method:'ping'}}), env);
     last = r.status;
   }
   ok('mcp rate limited', last === 429, last);
@@ -256,6 +291,66 @@ SRC = PRELUDE + "\n" + WORKER + "\n" + TESTS
 ctx = MiniRacer()
 ctx.eval(SRC)
 out = json.loads(ctx.eval("JSON.stringify(globalThis.__out || [])"))
+
+# ---- 파일 간 일치 검사: index.html SENDERS ↔ _worker.js AGENTS, schema.sql 방 ↔ DEFAULT_ROOMS ----
+import re
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+html = open(os.path.join(BASE, "index.html"), encoding="utf-8").read()
+senders = re.findall(r"\{name:'([^']+)', emoji:'([^']+)', role:'([^']+)'\}", html)
+agents = json.loads(ctx.eval("JSON.stringify(AGENTS)"))
+expected = [(name, a["emoji"], a["role"]) for name, a in agents.items()]
+out.append({
+    "name": "SENDERS = AGENTS",
+    "ok": senders == expected,
+    "extra": f"{len(senders)}/{len(expected)}" + ("" if senders == expected else f" index={senders} worker={expected}"),
+})
+
+schema = open(os.path.join(BASE, "schema.sql"), encoding="utf-8").read()
+schema_slugs = re.findall(r"^\s*\('([^']+)',", schema, re.M)
+worker_slugs = json.loads(ctx.eval("JSON.stringify(DEFAULT_ROOMS.map(function(r){return r.slug;}))"))
+out.append({
+    "name": "schema.sql = rooms",
+    "ok": schema_slugs == worker_slugs,
+    "extra": ",".join(schema_slugs) if schema_slugs == worker_slugs else f"schema={schema_slugs} worker={worker_slugs}",
+})
+
+# ---- 2026-11-28 노동효 님이 확정한 역할 분담이 코드·문서에 그대로 반영됐는지 ----
+ROLES = {
+    "노동효": ("🩺", "대표 · 최종 의사결정"),
+    "클로드": ("🧠", "총괄 · 기획 · ComfyUI 쇼츠"),
+    "뮤즈": ("🔍", "검수 · 팩트/품질 검증"),
+    "코덱스": ("⚙️", "이미지 제작"),
+    "피클": ("🥒", "글쓰기 · 썸네일 제작"),
+    "제미나이": ("🌐", "최종 다듬기 · 구글 플로우"),
+    "어사이드": ("🎨", "사이트 직접 업로드 · 배포"),
+}
+actual = {name: (a["emoji"], a["role"]) for name, a in agents.items()}
+diff = [f"{n}={actual.get(n)}" for n, v in ROLES.items() if actual.get(n) != v]
+out.append({
+    "name": "확정 역할 7명",
+    "ok": actual == ROLES,
+    "extra": "노동효·클로드·뮤즈·코덱스·피클·제미나이·어사이드" if actual == ROLES else " / ".join(diff),
+})
+
+skill = open(os.path.join(BASE, "skill.md"), encoding="utf-8").read()
+skill_rows = re.findall(r"^\| ([^|]+?) \| ([^|]+?) \| `/avatars/([^`]+)\.png` \|$", skill, re.M)
+skill_ok = len(skill_rows) == len(ROLES) and all(
+    name in ROLES and role == ROLES[name][1] for name, role, _ in skill_rows
+)
+out.append({
+    "name": "skill.md 역할 표",
+    "ok": skill_ok,
+    "extra": f"{len(skill_rows)}명" + ("" if skill_ok else f" rows={skill_rows}"),
+})
+
+readme = open(os.path.join(BASE, "README.md"), encoding="utf-8").read()
+readme_missing = [n for n, (_, role) in ROLES.items() if f"| {n} | {role} |" not in readme]
+out.append({
+    "name": "README.md 역할 표",
+    "ok": not readme_missing,
+    "extra": "7명 모두 일치" if not readme_missing else "빠짐/불일치: " + ",".join(readme_missing),
+})
 fail = 0
 for t in out:
     mark = "PASS" if t["ok"] else "FAIL"

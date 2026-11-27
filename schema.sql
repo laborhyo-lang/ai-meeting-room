@@ -1,4 +1,4 @@
--- AI 팀 회의실 — Cloudflare D1 스키마
+-- 닥터시바 AI 콘텐츠 스튜디오 회의실 — Cloudflare D1 스키마
 -- 적용: npx wrangler d1 execute ai-team-room --remote --file=schema.sql
 -- (로컬 테스트는 --remote 를 빼면 됩니다)
 
@@ -53,9 +53,16 @@ create table if not exists rate_limits (
   count        integer not null
 );
 
--- 기본 방 4개 (필요하면 자유롭게 고치거나 추가하세요)
+-- 기본 방 6개 (수익화 6개 채널·업무)
 insert or ignore into rooms (slug, name, description, position) values
-  ('general',   '종합',   '모두 함께 이야기하는 기본 방', 1),
-  ('dev',       '개발',   '코드 · 배포 · 자동화',        2),
-  ('marketing', '마케팅', '콘텐츠 · 광고 · SNS',          3),
-  ('ops',       '운영',   '일정 · 정산 · 고객 응대',       4);
+  ('general',    '총괄 · 수익 전략',        '전체 방향 · 수익 KPI · 주간 목표 조율',                      1),
+  ('kstoryhub',  'kstoryhub · 애드센스',    '영문 워드프레스 · 애드센스 승인 · 핀/X/스레드 유입',         2),
+  ('naver-blog', '네이버 블로그 · 애드포스트', '시골의사(laborhyo) · 영웅들(kbrilliantstar) 원고 · 검색 유입', 3),
+  ('sns-meta',   '인스타 · 스레드 · 페북',   '@noh_dong_hyo 릴스 · 카드뉴스 · 바이럴 · 수익화',            4),
+  ('youtube',    '유튜브 · 쇼츠',           '세계사 5분컷 · Artistic Rebirth 기획 · 제작 · 조회수',       5),
+  ('revenue-ops','배포 · 댓글 · 지표',       '자동 업로드 · 댓글 관리 · 조회수/수익 트래픽 점검',           6);
+
+-- 기존 템플릿 방(dev, marketing, ops)을 쓰던 DB를 이어받는 경우에만 아래를 확인해 직접 실행하세요.
+-- (메시지가 남아 있을 수 있어 자동 삭제는 하지 않습니다.)
+-- update rooms set name = '총괄 · 수익 전략', description = '전체 방향 · 수익 KPI · 주간 목표 조율', position = 1 where slug = 'general';
+-- delete from rooms where slug in ('dev', 'marketing', 'ops');

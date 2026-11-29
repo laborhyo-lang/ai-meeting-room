@@ -465,10 +465,10 @@ async function callGemini(env, transcript) {
     `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${GEMINI_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
     `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 피클, 어사이드)과 함께 일한다. ` +
     `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
-    `인사말·서론 없이 바로 본론만, 3~5문장 이내로.`;
+    `인사말·서론 없이 바로 본론만, 3~5문장 이내로. 문장을 중간에 끊지 말고 반드시 끝까지 완결해라.`;
   const body = {
     contents: [{ parts: [{ text: `${systemPrompt}\n\n--- 최근 대화 ---\n${transcript}` }] }],
-    generationConfig: { maxOutputTokens: 500, temperature: 0.7 },
+    generationConfig: { maxOutputTokens: 1024, temperature: 0.7 },
   };
   const resp = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${env.GEMINI_API_KEY}`,
@@ -520,7 +520,14 @@ async function geminiAutoRespond(env) {
       agent: GEMINI_AGENT_NAME,
     });
   }
-  await setCursor(env, GEMINI_AGENT_NAME, latestId);
+  // 답변은 이미 올라갔으니, 커서 갱신이 일시적으로 실패해도(D1 경합 등) 한 번 더 시도해서
+  // 같은 메시지에 여러 번 답하거나 영원히 같은 지점에 멈추는 것을 막는다.
+  try {
+    await setCursor(env, GEMINI_AGENT_NAME, latestId);
+  } catch (e) {
+    console.error('gemini_cursor_update_failed_retrying: ' + (e && e.message ? e.message : String(e)));
+    await setCursor(env, GEMINI_AGENT_NAME, latestId);
+  }
 }
 
 /* ---------- 플럭스(Workers AI 이미지 생성) 자동 응답 ---------- */

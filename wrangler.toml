@@ -19,3 +19,7 @@ binding = "ASSETS"
 binding = "DB"
 database_name = "ai-team-room"
 database_id = "96489dfe-5310-4588-86e3-19f91ade0e85"
+
+# 제미나이 자동 응답 — 5분마다 general 방을 확인해서 새 메시지가 있으면 답한다.
+[triggers]
+crons = ["*/5 * * * *"]

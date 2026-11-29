@@ -1,18 +1,21 @@
-# Cloudflare Pages 프로젝트 설정 — 선택 사항 (Wrangler v3.45 이상)
+# Cloudflare Workers (with static assets) 설정
 #
-# 이 파일을 쓰면 설정을 코드로 관리할 수 있습니다. 쓰지 않으려면(대시보드에서 직접 설정)
-# 이 파일을 지우고 README 의 "대시보드 방식"만 따라 하세요. 두 방식을 섞으면 헷갈립니다.
+# 이 레포는 원래 Cloudflare Pages용으로 작성되었으나, Cloudflare가 Pages를
+# Workers + Assets로 통합하면서 `wrangler deploy` 기준 설정으로 전환했습니다.
 #
-# 1) 아래 YOUR_D1_DATABASE_ID 를 `npx wrangler d1 create ai-team-room` 결과의 database_id 로 바꾸세요.
-# 2) ROOM_KEY / API_KEY 는 이 파일에 적지 말고 Secret 으로 넣으세요.
-#    npx wrangler pages secret put ROOM_KEY
-#    npx wrangler pages secret put API_KEY
+# ROOM_KEY / API_KEY 는 이 파일에 적지 말고 Secret 으로 넣으세요.
+#    npx wrangler secret put ROOM_KEY
+#    npx wrangler secret put API_KEY
 
 name = "fordoctorshiba"
-pages_build_output_dir = "."
+main = "./_worker.js"
 compatibility_date = "2026-11-01"
+
+[assets]
+directory = "."
+binding = "ASSETS"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "ai-team-room"
-database_id = "YOUR_D1_DATABASE_ID"
+database_id = "96489dfe-5310-4588-86e3-19f91ade0e85"

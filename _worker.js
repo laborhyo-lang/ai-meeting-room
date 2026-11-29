@@ -530,14 +530,39 @@ const ART_ROOM_SLUG = 'general';
 const ART_CONTEXT_LIMIT = 20;
 const ART_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 const ART_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
-const ART_KEYWORDS = ['이미지', '그림', '썸네일', '일러스트', '그려줘', '그려 줘', '사진 만들', 'image', 'draw'];
+// 실제로 "그려줘/만들어줘" 류의 명령형이 있을 때만 이미지 요청으로 인정한다.
+// 단순히 '이미지'/'그림' 단어가 들어있다는 이유만으로는 반응하지 않는다 —
+// 그렇게 하면 "이미지화하지 말아줘" 같은 지시/메타 발언까지 오인해서 폭주한다.
+const ART_REQUEST_PATTERNS = [
+  /(그려|만들어)\s*(줘|줄래|주세요|주실래요?|주시겠|달라고?|부탁)/,
+  /(이미지|그림|썸네일|일러스트|사진)\s*(를|을)?\s*(그려|만들어)/,
+  /\bdraw\b/i,
+  /\bimage\b[^.]{0,20}\b(please|generate|create)\b/i,
+  /\bgenerate\b[^.]{0,20}\bimage\b/i,
+];
+
+// 이런 말이 섞여 있으면 "그리라"가 아니라 "그리지 말라"는 지시/메타 발언이므로 무시한다.
+const ART_NEGATION_PATTERNS = [
+  /하지\s*말/,
+  /말아\s*(줘|주세요|달라)/,
+  /말고/,
+  /안\s*(하도록|되게)/,
+  /그만/,
+  /자제/,
+  /줄여/,
+];
+
+function isImageRequest(text) {
+  const t = String(text || '');
+  if (ART_NEGATION_PATTERNS.some((re) => re.test(t))) return false;
+  return ART_REQUEST_PATTERNS.some((re) => re.test(t));
+}
 
 function findImageRequest(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.sender === ART_AGENT_NAME) continue;
-    const lower = String(m.content || '').toLowerCase();
-    if (ART_KEYWORDS.some((k) => lower.includes(k.toLowerCase()))) return m;
+    if (isImageRequest(m.content)) return m;
   }
   return null;
 }
@@ -551,14 +576,42 @@ async function generateAiImage(env, prompt) {
   return result.image; // base64 (prefix 없음)
 }
 
-async function callArtText(env, transcript) {
+// 잡담이 섞인 한국어 요청에서 실제 이미지 의도만 뽑아 깔끔한 영어 프롬프트로 바꾼다.
+// 실패하면 null을 반환해 원문(한국어 그대로)을 폴백으로 쓰게 한다.
+async function refineImagePrompt(env, rawText) {
+  try {
+    const result = await env.AI.run(ART_TEXT_MODEL, {
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You turn a Korean chat message that contains an image request (possibly mixed with small talk) into a short, clean English prompt for an image generation model. ' +
+            'Output ONLY the English prompt text itself — no quotes, no explanation, no labels.',
+        },
+        { role: 'user', content: String(rawText || '').slice(0, 1000) },
+      ],
+      max_tokens: 150,
+    });
+    const text = result && (result.response || result.result);
+    const cleaned = text ? String(text).trim().replace(/^["']|["']$/g, '') : '';
+    return cleaned || null;
+  } catch (e) {
+    console.error('art_prompt_refine_failed: ' + (e && e.message ? e.message : String(e)));
+    return null;
+  }
+}
+
+async function callArtText(env, transcript, hasImageRequest) {
   const roleInfo = AGENTS[ART_AGENT_NAME];
+  const drawingNote = hasImageRequest
+    ? `지금 누군가 실제로 이미지를 그려달라고 요청했다 — 네가 바로 그려서 따로 올릴 것이므로 "그려드리겠습니다" 정도로만 짧게 답해라.`
+    : `지금은 이미지 요청이 없다 — "그려드리겠습니다" 같은 말은 하지 마라. 이미지/그림이라는 단어가 대화에 나오더라도 그것이 지시나 잡담이면 그림을 그리겠다고 답하지 말고, 그냥 네 역할 관점에서 짧은 의견이나 리액션만 해라. 딱히 할 말이 없으면 아주 짧게 공감만 하고 끝내라.`;
   const systemPrompt =
     `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${ART_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
     `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 제미나이, 피클, 어사이드)과 함께 일한다. ` +
     `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
     `인사말·서론 없이 바로 본론만, 2~4문장 이내로. ` +
-    `누가 이미지/그림/썸네일을 요청하면, 네가 바로 그려서 따로 올릴 것이므로 "그려드리겠습니다" 정도로만 짧게 답해라.`;
+    drawingNote;
   const result = await env.AI.run(ART_TEXT_MODEL, {
     messages: [
       { role: 'system', content: systemPrompt },
@@ -585,10 +638,12 @@ async function artAutoRespond(env) {
     return;
   }
 
+  const request = findImageRequest(messages);
+
   const transcript = messages.map((m) => `${m.sender}: ${m.content}`).join('\n');
   let replyText = '';
   try {
-    replyText = await callArtText(env, transcript);
+    replyText = await callArtText(env, transcript, !!request);
   } catch (e) {
     console.error('art_text_failed: ' + (e && e.message ? e.message : String(e)));
     return; // 커서를 올리지 않아 다음 실행 때 재시도한다.
@@ -599,16 +654,17 @@ async function artAutoRespond(env) {
     });
   }
 
-  const request = findImageRequest(messages);
   if (request) {
     try {
-      const imageB64 = await generateAiImage(env, request.content);
+      const refined = await refineImagePrompt(env, request.content);
+      const finalPrompt = refined || request.content;
+      const imageB64 = await generateAiImage(env, finalPrompt);
       await postMessage(
         env,
         ART_ROOM_SLUG,
         {
           sender: ART_AGENT_NAME,
-          content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(request.content).slice(0, 200) + ')',
+          content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(finalPrompt).slice(0, 200) + ')',
           reply_to_id: request.id,
           attachment: { filename: 'image.jpg', mime_type: 'image/jpeg', data_base64: imageB64 },
         },

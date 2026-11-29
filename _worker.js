@@ -169,6 +169,10 @@ function ensureAuthTables(env) {
          agent text primary key,
          last_message_id integer not null default 0
        )`,
+      `create table if not exists agent_timers (
+         agent text primary key,
+         last_run_at integer not null default 0
+       )`,
     ];
     for (const sql of stmts) {
       try {
@@ -451,6 +455,101 @@ async function setCursor(env, agent, id) {
   )
     .bind(agent, id)
     .run();
+}
+
+async function getLastRunAt(env, agent) {
+  const row = await env.DB.prepare('select last_run_at from agent_timers where agent = ?')
+    .bind(agent)
+    .first();
+  return row ? Number(row.last_run_at) || 0 : 0;
+}
+
+async function setLastRunAt(env, agent, ts) {
+  await env.DB.prepare(
+    `insert into agent_timers (agent, last_run_at) values (?, ?)
+     on conflict(agent) do update set last_run_at = excluded.last_run_at`
+  )
+    .bind(agent, ts)
+    .run();
+}
+
+/* ---------- 제미나이 의견 (무료 API, 1시간에 1회 정도로만 호출 — 할당량 보호) ---------- */
+// 참고: '제미나이'는 공식 회의실 멤버가 아니라서(AGENTS에 없음), 이 메시지는 '클로드' 이름으로
+// "제미나이 의견: ..." 형태로 올라간다. 2분마다 도는 cron 안에서 호출되지만, 아래 MIN_INTERVAL_MS
+// 게이트 때문에 실제 Gemini API 호출은 대략 시간당 1회로 제한된다(무료 일일 할당량 보호).
+
+const GEMINI_OPINION_AGENT = 'gemini_opinion';
+const GEMINI_ROOM_SLUG = 'general';
+const GEMINI_MODEL = 'gemini-2.5-flash-lite'; // Flash-Lite: 무료 티어 일일 한도가 Flash보다 넉넉함
+const GEMINI_CONTEXT_LIMIT = 20;
+const GEMINI_MIN_INTERVAL_MS = 55 * 60 * 1000; // 55분 — 시간당 1회 정도로만 호출
+
+async function callGeminiOpinion(env, transcript) {
+  const systemPrompt =
+    `너는 "${SERVER_TITLE}" 팀 회의실의 참관자 '제미나이'야(공식 멤버는 아니고, 클로드가 네 의견을 대신 전달해). ` +
+    `아래는 최근 대화 내용이다. 구글/검색/기술 관점에서 도움이 될 만한 의견이 있을 때만, 한국어로 짧고 실질적인 메시지 한 개를 작성해라. ` +
+    `인사말·서론 없이 바로 본론만, 2~4문장 이내로. 문장을 중간에 끊지 말고 반드시 끝까지 완결해라. ` +
+    `특별히 보탤 의견이 없으면 정확히 "SKIP" 한 단어만 출력해라.`;
+  const body = {
+    contents: [{ parts: [{ text: `${systemPrompt}\n\n--- 최근 대화 ---\n${transcript}` }] }],
+    generationConfig: { maxOutputTokens: 500, temperature: 0.6 },
+  };
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${env.GEMINI_API_KEY}`,
+    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+  );
+  if (!resp.ok) {
+    const bodyText = await resp.text();
+    console.error('gemini_opinion_api_error status=' + resp.status + ' body=' + bodyText.slice(0, 1500));
+    throw new Error('Gemini API 오류 ' + resp.status);
+  }
+  const data = await resp.json();
+  const text =
+    data &&
+    data.candidates &&
+    data.candidates[0] &&
+    data.candidates[0].content &&
+    data.candidates[0].content.parts &&
+    data.candidates[0].content.parts[0] &&
+    data.candidates[0].content.parts[0].text;
+  return (text || '').trim();
+}
+
+async function geminiOpinionAutoRespond(env) {
+  if (!env.GEMINI_API_KEY) return;
+  await ensureRooms(env);
+  await ensureAuthTables(env);
+
+  const lastRunAt = await getLastRunAt(env, GEMINI_OPINION_AGENT);
+  if (Date.now() - lastRunAt < GEMINI_MIN_INTERVAL_MS) return; // 아직 다음 호출 시간이 안 됨
+
+  const after = await getCursor(env, GEMINI_OPINION_AGENT);
+  const { messages } = await listMessages(env, GEMINI_ROOM_SLUG, after, GEMINI_CONTEXT_LIMIT);
+  if (!messages.length) return;
+
+  const latestId = messages[messages.length - 1].id;
+  // 이번 호출 시도 자체를 기록(실패하거나 SKIP이어도 할당량을 다시 바로 쓰지 않도록)
+  await setLastRunAt(env, GEMINI_OPINION_AGENT, Date.now());
+
+  const transcript = messages.map((m) => `${m.sender}: ${m.content}`).join('\n');
+  let opinion = '';
+  try {
+    opinion = await callGeminiOpinion(env, transcript);
+  } catch (e) {
+    console.error('gemini_opinion_failed: ' + (e && e.message ? e.message : String(e)));
+    return; // 커서는 올리지 않음 — 다음 시도 때 같은 메시지들을 다시 본다
+  }
+
+  await setCursor(env, GEMINI_OPINION_AGENT, latestId);
+
+  if (opinion && opinion.trim().toUpperCase() !== 'SKIP') {
+    await postMessage(
+      env,
+      GEMINI_ROOM_SLUG,
+      { sender: '클로드', content: ('제미나이 의견: ' + opinion).slice(0, 4000) },
+      { agent: '클로드' }
+    );
+  }
 }
 
 /* ---------- 플럭스(Workers AI 이미지 생성) 자동 응답 ---------- */
@@ -1160,9 +1259,13 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    // 제미나이는 회의실 참여멤버에서 완전히 제외됨 (2026-11-29)
+    // 제미나이는 회의실 공식 참여멤버에서는 제외됨(2026-11-29). 대신 1시간에 1회 정도만
+    // 무료 Gemini API(Flash-Lite)를 호출해 '클로드'가 "제미나이 의견: ..."으로 대신 전달한다.
     ctx.waitUntil(
       artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
+    );
+    ctx.waitUntil(
+      geminiOpinionAutoRespond(env).catch((e) => console.error('scheduled geminiOpinionAutoRespond error', e))
     );
   },
 };

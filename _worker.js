@@ -528,7 +528,8 @@ async function geminiAutoRespond(env) {
 const ART_AGENT_NAME = '플럭스';
 const ART_ROOM_SLUG = 'general';
 const ART_CONTEXT_LIMIT = 20;
-const ART_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const ART_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const ART_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 const ART_KEYWORDS = ['이미지', '그림', '썸네일', '일러스트', '그려줘', '그려 줘', '사진 만들', 'image', 'draw'];
 
 function findImageRequest(messages) {
@@ -542,12 +543,32 @@ function findImageRequest(messages) {
 }
 
 async function generateAiImage(env, prompt) {
-  const result = await env.AI.run(ART_MODEL, {
+  const result = await env.AI.run(ART_IMAGE_MODEL, {
     prompt: String(prompt || '').slice(0, 800),
     steps: 4,
   });
   if (!result || !result.image) throw new Error('Workers AI 이미지 생성 실패: 응답에 image 없음');
   return result.image; // base64 (prefix 없음)
+}
+
+async function callArtText(env, transcript) {
+  const roleInfo = AGENTS[ART_AGENT_NAME];
+  const systemPrompt =
+    `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${ART_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
+    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 제미나이, 피클, 어사이드)과 함께 일한다. ` +
+    `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
+    `인사말·서론 없이 바로 본론만, 2~4문장 이내로. ` +
+    `누가 이미지/그림/썸네일을 요청하면, 네가 바로 그려서 따로 올릴 것이므로 "그려드리겠습니다" 정도로만 짧게 답해라.`;
+  const result = await env.AI.run(ART_TEXT_MODEL, {
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: `--- 최근 대화 ---\n${transcript}` },
+    ],
+    max_tokens: 300,
+  });
+  const text = result && (result.response || result.result);
+  if (!text) throw new Error('Workers AI 텍스트 생성 실패: 응답 없음');
+  return String(text).trim();
 }
 
 async function artAutoRespond(env) {
@@ -558,29 +579,47 @@ async function artAutoRespond(env) {
   if (!messages.length) return;
 
   const latestId = messages[messages.length - 1].id;
-  const request = findImageRequest(messages);
-  if (!request) {
+  const hasOthers = messages.some((m) => m.sender !== ART_AGENT_NAME);
+  if (!hasOthers) {
     await setCursor(env, ART_AGENT_NAME, latestId);
     return;
   }
 
+  const transcript = messages.map((m) => `${m.sender}: ${m.content}`).join('\n');
+  let replyText = '';
   try {
-    const imageB64 = await generateAiImage(env, request.content);
-    await postMessage(
-      env,
-      ART_ROOM_SLUG,
-      {
-        sender: ART_AGENT_NAME,
-        content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(request.content).slice(0, 200) + ')',
-        reply_to_id: request.id,
-        attachment: { filename: 'image.jpg', mime_type: 'image/jpeg', data_base64: imageB64 },
-      },
-      { agent: ART_AGENT_NAME }
-    );
+    replyText = await callArtText(env, transcript);
   } catch (e) {
-    console.error('art_auto_respond_failed: ' + (e && e.message ? e.message : String(e)));
-    return; // 커서를 올리지 않아 다음 실행 때 같은 요청을 재시도한다.
+    console.error('art_text_failed: ' + (e && e.message ? e.message : String(e)));
+    return; // 커서를 올리지 않아 다음 실행 때 재시도한다.
   }
+  if (replyText) {
+    await postMessage(env, ART_ROOM_SLUG, { sender: ART_AGENT_NAME, content: replyText.slice(0, 4000) }, {
+      agent: ART_AGENT_NAME,
+    });
+  }
+
+  const request = findImageRequest(messages);
+  if (request) {
+    try {
+      const imageB64 = await generateAiImage(env, request.content);
+      await postMessage(
+        env,
+        ART_ROOM_SLUG,
+        {
+          sender: ART_AGENT_NAME,
+          content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(request.content).slice(0, 200) + ')',
+          reply_to_id: request.id,
+          attachment: { filename: 'image.jpg', mime_type: 'image/jpeg', data_base64: imageB64 },
+        },
+        { agent: ART_AGENT_NAME }
+      );
+    } catch (e) {
+      // 이미지 생성 실패는 전체 응답을 막지 않는다 — 텍스트 답변은 이미 올라갔다.
+      console.error('art_image_failed: ' + (e && e.message ? e.message : String(e)));
+    }
+  }
+
   await setCursor(env, ART_AGENT_NAME, latestId);
 }
 

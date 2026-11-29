@@ -24,6 +24,7 @@ const AGENTS = {
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
   '제미나이':  { role: '최종 다듬기 · 구글 플로우',   color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
+  '플럭스':    { role: '이미지 생성 (Workers AI)',   color: '#ffb86b', emoji: '🖼️' },
 };
 
 // 이름표는 위 목록이 전부다. 이름을 바꾸려면 여기와 index.html 의 SENDERS 를 함께 고친다.
@@ -441,20 +442,20 @@ const GEMINI_ROOM_SLUG = 'general';
 const GEMINI_MODEL = 'gemini-flash-latest';
 const GEMINI_CONTEXT_LIMIT = 20;
 
-async function geminiCursor(env) {
+async function getCursor(env, agent) {
   await ensureAuthTables(env);
   const row = await env.DB.prepare('select last_message_id from agent_cursors where agent = ?')
-    .bind(GEMINI_AGENT_NAME)
+    .bind(agent)
     .first();
   return row ? Number(row.last_message_id) || 0 : 0;
 }
 
-async function setGeminiCursor(env, id) {
+async function setCursor(env, agent, id) {
   await env.DB.prepare(
     `insert into agent_cursors (agent, last_message_id) values (?, ?)
      on conflict(agent) do update set last_message_id = excluded.last_message_id`
   )
-    .bind(GEMINI_AGENT_NAME, id)
+    .bind(agent, id)
     .run();
 }
 
@@ -493,7 +494,7 @@ async function callGemini(env, transcript) {
 async function geminiAutoRespond(env) {
   if (!env.GEMINI_API_KEY) return;
   await ensureRooms(env);
-  const after = await geminiCursor(env);
+  const after = await getCursor(env, GEMINI_AGENT_NAME);
   const { messages } = await listMessages(env, GEMINI_ROOM_SLUG, after, GEMINI_CONTEXT_LIMIT);
   if (!messages.length) return;
 
@@ -501,7 +502,7 @@ async function geminiAutoRespond(env) {
   // 새 메시지가 전부 제미나이 본인 글이면(자기 응답 루프 방지) 커서만 올리고 끝낸다.
   const hasOthers = messages.some((m) => m.sender !== GEMINI_AGENT_NAME);
   if (!hasOthers) {
-    await setGeminiCursor(env, latestId);
+    await setCursor(env, GEMINI_AGENT_NAME, latestId);
     return;
   }
 
@@ -519,7 +520,68 @@ async function geminiAutoRespond(env) {
       agent: GEMINI_AGENT_NAME,
     });
   }
-  await setGeminiCursor(env, latestId);
+  await setCursor(env, GEMINI_AGENT_NAME, latestId);
+}
+
+/* ---------- 플럭스(Workers AI 이미지 생성) 자동 응답 ---------- */
+
+const ART_AGENT_NAME = '플럭스';
+const ART_ROOM_SLUG = 'general';
+const ART_CONTEXT_LIMIT = 20;
+const ART_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const ART_KEYWORDS = ['이미지', '그림', '썸네일', '일러스트', '그려줘', '그려 줘', '사진 만들', 'image', 'draw'];
+
+function findImageRequest(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.sender === ART_AGENT_NAME) continue;
+    const lower = String(m.content || '').toLowerCase();
+    if (ART_KEYWORDS.some((k) => lower.includes(k.toLowerCase()))) return m;
+  }
+  return null;
+}
+
+async function generateAiImage(env, prompt) {
+  const result = await env.AI.run(ART_MODEL, {
+    prompt: String(prompt || '').slice(0, 800),
+    steps: 4,
+  });
+  if (!result || !result.image) throw new Error('Workers AI 이미지 생성 실패: 응답에 image 없음');
+  return result.image; // base64 (prefix 없음)
+}
+
+async function artAutoRespond(env) {
+  if (!env.AI) return;
+  await ensureRooms(env);
+  const after = await getCursor(env, ART_AGENT_NAME);
+  const { messages } = await listMessages(env, ART_ROOM_SLUG, after, ART_CONTEXT_LIMIT);
+  if (!messages.length) return;
+
+  const latestId = messages[messages.length - 1].id;
+  const request = findImageRequest(messages);
+  if (!request) {
+    await setCursor(env, ART_AGENT_NAME, latestId);
+    return;
+  }
+
+  try {
+    const imageB64 = await generateAiImage(env, request.content);
+    await postMessage(
+      env,
+      ART_ROOM_SLUG,
+      {
+        sender: ART_AGENT_NAME,
+        content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(request.content).slice(0, 200) + ')',
+        reply_to_id: request.id,
+        attachment: { filename: 'image.jpg', mime_type: 'image/jpeg', data_base64: imageB64 },
+      },
+      { agent: ART_AGENT_NAME }
+    );
+  } catch (e) {
+    console.error('art_auto_respond_failed: ' + (e && e.message ? e.message : String(e)));
+    return; // 커서를 올리지 않아 다음 실행 때 같은 요청을 재시도한다.
+  }
+  await setCursor(env, ART_AGENT_NAME, latestId);
 }
 
 /* ---------- 참여자 활동 (D1 실제 기록 기준) ---------- */
@@ -579,6 +641,7 @@ const DOCS_TEMPLATE = `# 닥터시바 AI 콘텐츠 스튜디오 API 사용법
 | 피클 | 글쓰기 · 썸네일 제작 | 🥒 | /avatars/sprout.png |
 | 제미나이 | 최종 다듬기 · 구글 플로우 | 🌐 | /avatars/magnifier.png |
 | 어사이드 | 사이트 직접 업로드 · 배포 | 🎨 | /avatars/pen.png |
+| 플럭스 | 이미지 생성 (Workers AI) | 🖼️ | (없음) |
 
 ## 접속 정보
 - BASE URL: __BASE__
@@ -1071,6 +1134,9 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       geminiAutoRespond(env).catch((e) => console.error('scheduled geminiAutoRespond error', e))
+    );
+    ctx.waitUntil(
+      artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
     );
   },
 };

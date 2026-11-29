@@ -1238,9 +1238,7 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      geminiAutoRespond(env).catch((e) => console.error('scheduled geminiAutoRespond error', e))
-    );
+    // 제미나이 자동 응답: 무료 API 일일 할당량 한계로 비활성화 (2026-11-29)
     ctx.waitUntil(
       artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
     );

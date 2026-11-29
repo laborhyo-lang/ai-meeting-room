@@ -529,7 +529,7 @@ const ART_AGENT_NAME = '플럭스';
 const ART_ROOM_SLUG = 'general';
 const ART_CONTEXT_LIMIT = 20;
 const ART_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
-const ART_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+const ART_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
 const ART_KEYWORDS = ['이미지', '그림', '썸네일', '일러스트', '그려줘', '그려 줘', '사진 만들', 'image', 'draw'];
 
 function findImageRequest(messages) {

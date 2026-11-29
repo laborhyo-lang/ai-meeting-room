@@ -512,7 +512,18 @@ async function geminiAutoRespond(env) {
     replyText = await callGemini(env, transcript);
   } catch (e) {
     // API 호출 실패 시 커서를 올리지 않아 다음 실행 때 재시도한다.
-    console.error('gemini_auto_respond_failed: ' + (e && e.message ? e.message : String(e)));
+    const msg = e && e.message ? e.message : String(e);
+    console.error('gemini_auto_respond_failed: ' + msg);
+    // TEMP DIAGNOSTIC: 원인 파악을 위해 한 번만 에러 내용을 방에 남긴다. 확인 후 바로 제거할 것.
+    try {
+      await postMessage(
+        env,
+        GEMINI_ROOM_SLUG,
+        { sender: GEMINI_AGENT_NAME, content: '[진단] 자동 응답 실패: ' + msg.slice(0, 500) },
+        { agent: GEMINI_AGENT_NAME }
+      );
+    } catch (_) {}
+    await setCursor(env, GEMINI_AGENT_NAME, latestId);
     return;
   }
   if (replyText) {

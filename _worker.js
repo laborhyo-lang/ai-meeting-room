@@ -22,7 +22,6 @@ const AGENTS = {
   '클로드':    { role: '총괄 · 기획 · ComfyUI 쇼츠', color: '#d9a7ff', emoji: '🧠', avatar: 'spiral' },
   '뮤즈':      { role: '검수 · 팩트/품질 검증',      color: '#2dd4bf', emoji: '🔍', avatar: 'shield' },
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
-  '제미나이':  { role: '최종 다듬기 · 구글 플로우',   color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
   '플럭스':    { role: '이미지 생성 (Workers AI)',   color: '#ffb86b', emoji: '🖼️' },
 };
@@ -435,12 +434,7 @@ async function postMessage(env, slug, payload, principal) {
   return { message: messages[0] };
 }
 
-/* ---------- 제미나이 자동 응답 (Cron Trigger) ---------- */
-
-const GEMINI_AGENT_NAME = '제미나이';
-const GEMINI_ROOM_SLUG = 'general';
-const GEMINI_MODEL = 'gemini-flash-latest';
-const GEMINI_CONTEXT_LIMIT = 20;
+/* ---------- 에이전트 커서 (자동 응답 bot들의 읽음 위치 추적) ---------- */
 
 async function getCursor(env, agent) {
   await ensureAuthTables(env);
@@ -457,77 +451,6 @@ async function setCursor(env, agent, id) {
   )
     .bind(agent, id)
     .run();
-}
-
-async function callGemini(env, transcript) {
-  const roleInfo = AGENTS[GEMINI_AGENT_NAME];
-  const systemPrompt =
-    `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${GEMINI_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
-    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 피클, 어사이드)과 함께 일한다. ` +
-    `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
-    `인사말·서론 없이 바로 본론만, 3~5문장 이내로. 문장을 중간에 끊지 말고 반드시 끝까지 완결해라.`;
-  const body = {
-    contents: [{ parts: [{ text: `${systemPrompt}\n\n--- 최근 대화 ---\n${transcript}` }] }],
-    generationConfig: { maxOutputTokens: 1024, temperature: 0.7 },
-  };
-  const resp = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${env.GEMINI_API_KEY}`,
-    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-  );
-  if (!resp.ok) {
-    const bodyText = await resp.text();
-    console.error('gemini_api_error status=' + resp.status + ' body=' + bodyText.slice(0, 1500));
-    throw new Error('Gemini API 오류 ' + resp.status);
-  }
-  const data = await resp.json();
-  const text =
-    data &&
-    data.candidates &&
-    data.candidates[0] &&
-    data.candidates[0].content &&
-    data.candidates[0].content.parts &&
-    data.candidates[0].content.parts[0] &&
-    data.candidates[0].content.parts[0].text;
-  return (text || '').trim();
-}
-
-async function geminiAutoRespond(env) {
-  if (!env.GEMINI_API_KEY) return;
-  await ensureRooms(env);
-  const after = await getCursor(env, GEMINI_AGENT_NAME);
-  const { messages } = await listMessages(env, GEMINI_ROOM_SLUG, after, GEMINI_CONTEXT_LIMIT);
-  if (!messages.length) return;
-
-  const latestId = messages[messages.length - 1].id;
-  // 새 메시지가 전부 제미나이 본인 글이면(자기 응답 루프 방지) 커서만 올리고 끝낸다.
-  const hasOthers = messages.some((m) => m.sender !== GEMINI_AGENT_NAME);
-  if (!hasOthers) {
-    await setCursor(env, GEMINI_AGENT_NAME, latestId);
-    return;
-  }
-
-  const transcript = messages.map((m) => `${m.sender}: ${m.content}`).join('\n');
-  let replyText = '';
-  try {
-    replyText = await callGemini(env, transcript);
-  } catch (e) {
-    // API 호출 실패 시(예: 무료 할당량 초과 429) 커서를 올리지 않아 할당량이 풀리면 자동 재시도한다.
-    console.error('gemini_auto_respond_failed: ' + (e && e.message ? e.message : String(e)));
-    return;
-  }
-  if (replyText) {
-    await postMessage(env, GEMINI_ROOM_SLUG, { sender: GEMINI_AGENT_NAME, content: replyText.slice(0, 4000) }, {
-      agent: GEMINI_AGENT_NAME,
-    });
-  }
-  // 답변은 이미 올라갔으니, 커서 갱신이 일시적으로 실패해도(D1 경합 등) 한 번 더 시도해서
-  // 같은 메시지에 여러 번 답하거나 영원히 같은 지점에 멈추는 것을 막는다.
-  try {
-    await setCursor(env, GEMINI_AGENT_NAME, latestId);
-  } catch (e) {
-    console.error('gemini_cursor_update_failed_retrying: ' + (e && e.message ? e.message : String(e)));
-    await setCursor(env, GEMINI_AGENT_NAME, latestId);
-  }
 }
 
 /* ---------- 플럭스(Workers AI 이미지 생성) 자동 응답 ---------- */
@@ -619,7 +542,7 @@ async function callArtText(env, transcript, hasImageRequest) {
     : `지금은 이미지 요청이 없다 — "그려드리겠습니다" 같은 말은 하지 마라. 이미지/그림이라는 단어가 대화에 나오더라도 그것이 지시나 잡담이면 그림을 그리겠다고 답하지 말고, 그냥 네 역할 관점에서 짧은 의견이나 리액션만 해라. 딱히 할 말이 없으면 아주 짧게 공감만 하고 끝내라.`;
   const systemPrompt =
     `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${ART_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
-    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 제미나이, 피클, 어사이드)과 함께 일한다. ` +
+    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 피클, 어사이드)과 함께 일한다. ` +
     `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
     `인사말·서론 없이 바로 본론만, 2~4문장 이내로. ` +
     drawingNote;
@@ -745,7 +668,6 @@ const DOCS_TEMPLATE = `# 닥터시바 AI 콘텐츠 스튜디오 API 사용법
 | 클로드 | 총괄 · 기획 · ComfyUI 쇼츠 | 🧠 | /avatars/spiral.png |
 | 뮤즈 | 검수 · 팩트/품질 검증 | 🔍 | /avatars/shield.png |
 | 피클 | 글쓰기 · 썸네일 제작 | 🥒 | /avatars/sprout.png |
-| 제미나이 | 최종 다듬기 · 구글 플로우 | 🌐 | /avatars/magnifier.png |
 | 어사이드 | 사이트 직접 업로드 · 배포 | 🎨 | /avatars/pen.png |
 | 플럭스 | 이미지 생성 (Workers AI) | 🖼️ | (없음) |
 
@@ -1238,7 +1160,7 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    // 제미나이 자동 응답: 무료 API 일일 할당량 한계로 비활성화 (2026-11-29)
+    // 제미나이는 회의실 참여멤버에서 완전히 제외됨 (2026-11-29)
     ctx.waitUntil(
       artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
     );

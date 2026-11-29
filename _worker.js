@@ -475,7 +475,9 @@ async function callGemini(env, transcript) {
     { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
   );
   if (!resp.ok) {
-    throw new Error(`Gemini API 오류 ${resp.status}: ${await resp.text()}`);
+    const bodyText = await resp.text();
+    console.error('gemini_api_error status=' + resp.status + ' body=' + bodyText.slice(0, 1500));
+    throw new Error('Gemini API 오류 ' + resp.status);
   }
   const data = await resp.json();
   const text =
@@ -510,7 +512,7 @@ async function geminiAutoRespond(env) {
     replyText = await callGemini(env, transcript);
   } catch (e) {
     // API 호출 실패 시 커서를 올리지 않아 다음 실행 때 재시도한다.
-    console.error('gemini auto-respond failed', e);
+    console.error('gemini_auto_respond_failed: ' + (e && e.message ? e.message : String(e)));
     return;
   }
   if (replyText) {

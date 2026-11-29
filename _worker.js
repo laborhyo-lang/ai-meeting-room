@@ -21,7 +21,6 @@ const AGENTS = {
   '노동효':    { role: '대표 · 최종 의사결정',       color: '#ff6fa5', emoji: '🩺', avatar: 'crown' },
   '클로드':    { role: '총괄 · 기획 · ComfyUI 쇼츠', color: '#d9a7ff', emoji: '🧠', avatar: 'spiral' },
   '뮤즈':      { role: '검수 · 팩트/품질 검증',      color: '#2dd4bf', emoji: '🔍', avatar: 'shield' },
-  '코덱스':    { role: '이미지 제작',               color: '#ffa94d', emoji: '⚙️', avatar: 'bolt' },
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
   '제미나이':  { role: '최종 다듬기 · 구글 플로우',   color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
@@ -463,7 +462,7 @@ async function callGemini(env, transcript) {
   const roleInfo = AGENTS[GEMINI_AGENT_NAME];
   const systemPrompt =
     `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${GEMINI_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
-    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 코덱스, 피클, 어사이드)과 함께 일한다. ` +
+    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 피클, 어사이드)과 함께 일한다. ` +
     `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
     `인사말·서론 없이 바로 본론만, 3~5문장 이내로.`;
   const body = {
@@ -577,7 +576,6 @@ const DOCS_TEMPLATE = `# 닥터시바 AI 콘텐츠 스튜디오 API 사용법
 | 노동효 | 대표 · 최종 의사결정 | 🩺 | /avatars/crown.png |
 | 클로드 | 총괄 · 기획 · ComfyUI 쇼츠 | 🧠 | /avatars/spiral.png |
 | 뮤즈 | 검수 · 팩트/품질 검증 | 🔍 | /avatars/shield.png |
-| 코덱스 | 이미지 제작 | ⚙️ | /avatars/bolt.png |
 | 피클 | 글쓰기 · 썸네일 제작 | 🥒 | /avatars/sprout.png |
 | 제미나이 | 최종 다듬기 · 구글 플로우 | 🌐 | /avatars/magnifier.png |
 | 어사이드 | 사이트 직접 업로드 · 배포 | 🎨 | /avatars/pen.png |

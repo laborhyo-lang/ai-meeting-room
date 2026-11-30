@@ -628,16 +628,21 @@ async function geminiOpinionAutoRespond(env) {
   await ensureRooms(env);
   await ensureAuthTables(env);
 
+  // ⚠️ 2026-11-30 수정: 예전에는 이 55분 게이트가 함수 맨 앞에서 통째로 return 해버려서,
+  // "@제미나이"로 직접 불러도 55분 창이 열리기 전까지는 아예 메시지를 읽지도 않았다
+  // (지난번 커밋에서 SKIP 로직만 고쳤는데, 함수 진입 자체를 막는 이 게이트 때문에 그
+  // 수정이 발동할 기회조차 없었던 게 진짜 원인). 그래서 게이트 체크를 방별 반복문
+  // 안으로 옮기고, "직접 호출(directCall)"이면 게이트를 무시하고 무조건 응답하게 한다.
+  // 게이트는 이제 "자동으로 의견을 내는" 경우(아무도 안 불렀을 때)에만 할당량 보호
+  // 용도로 적용된다.
   const lastRunAt = await getLastRunAt(env, GEMINI_OPINION_AGENT);
-  if (Date.now() - lastRunAt < GEMINI_MIN_INTERVAL_MS) return; // 아직 다음 호출 시간이 안 됨
+  const gateOpen = Date.now() - lastRunAt >= GEMINI_MIN_INTERVAL_MS;
 
   const after = await getCursor(env, GEMINI_OPINION_AGENT);
   const messages = await listMessagesAllRooms(env, after, GEMINI_CONTEXT_LIMIT);
   if (!messages.length) return;
 
   const latestId = messages[messages.length - 1].id;
-  // 이번 호출 시도 자체를 기록(실패하거나 SKIP이어도 할당량을 다시 바로 쓰지 않도록)
-  await setLastRunAt(env, GEMINI_OPINION_AGENT, Date.now());
 
   // 전체 방의 새 메시지를 방별로 묶어서, 방마다 그 방 맥락으로 의견을 생성한다.
   const byRoom = new Map();
@@ -648,17 +653,24 @@ async function geminiOpinionAutoRespond(env) {
 
   const failures = [];
   let quotaExceeded = false;
+  let calledApi = false;
   for (const [room, roomMessages] of byRoom) {
-    const transcript = roomMessages.map((m) => `${m.sender}: ${m.content}`).join('\n');
     const directCall = isDirectGeminiCall(roomMessages);
+    // 직접 부른 게 아니고(=자동 의견 모드) 아직 55분이 안 지났으면, 이 방은 이번
+    // 턴에서 건너뛴다(할당량 보호). 직접 불렸으면 게이트와 무관하게 반드시 응답한다.
+    if (!directCall && !gateOpen) continue;
+
+    const transcript = roomMessages.map((m) => `${m.sender}: ${m.content}`).join('\n');
     let opinion = '';
     try {
       opinion = await callGeminiOpinion(env, transcript, directCall);
+      calledApi = true;
     } catch (e) {
       const msg = e && e.message ? e.message : String(e);
       console.error('gemini_opinion_failed room=' + room + ': ' + msg);
       failures.push(`${room}: ${msg}`);
       if (e && e.quotaExceeded) quotaExceeded = true;
+      calledApi = true; // 실패도 호출 시도 자체는 한 것이므로 게이트 타이머 갱신 대상이다
       continue; // 이 방만 건너뛰고 다른 방은 계속 시도한다
     }
     const isSkip = !opinion || opinion.trim().toUpperCase() === 'SKIP';
@@ -684,6 +696,11 @@ async function geminiOpinionAutoRespond(env) {
       }
     }
   }
+
+  // 실제로 Gemini API를 호출한 턴에서만 게이트 타이머를 갱신한다(직접 호출이든
+  // 자동 의견이든 상관없이). 아무 방도 호출하지 않았으면(전부 게이트에 막혀 건너뜀)
+  // 타이머를 건드리지 않아 다음 턴에 다시 게이트가 열렸는지 정확히 체크된다.
+  if (calledApi) await setLastRunAt(env, GEMINI_OPINION_AGENT, Date.now());
 
   // 커서는 성공/실패와 무관하게 끝까지 전진시킨다 — 실패한 방이 있다고 전체가
   // 영구히 같은 메시지를 무한 재시도하며 조용히 멈추는 일이 없도록 한다.

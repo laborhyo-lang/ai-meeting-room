@@ -28,6 +28,9 @@ const AGENTS = {
   // flux-1-schnell이 width/height·negative_prompt를 지원하지 않아 16:9·얼굴 제외 등
   // 지시를 못 따라서). 과거 메시지는 DB에 그대로 남아있고 비공식(legacy) 발신자로만 보인다.
   // scheduled()에서도 artAutoRespond() 호출을 껐다.
+  // 2026-11-30: 같은 이미지 담당 자리에 '루시드'(Leonardo Lucid Origin)를 새로 넣었다.
+  //   16:9/9:16 같은 비율(width/height)을 지원해서 플럭스의 한계를 해결한다.
+  '루시드':    { role: '이미지 생성 (Lucid Origin)', color: '#ffb86b', emoji: '🖼️' },
 };
 
 // 이름표는 위 목록이 전부다. 이름을 바꾸려면 여기와 index.html 의 SENDERS 를 함께 고친다.
@@ -723,11 +726,16 @@ async function geminiOpinionAutoRespond(env) {
   }
 }
 
-/* ---------- 플럭스(Workers AI 이미지 생성) 자동 응답 ---------- */
+/* ---------- 루시드(Workers AI 이미지 생성) 자동 응답 ---------- */
+// 2026-11-30: 플럭스(flux-1-schnell) → 루시드(@cf/leonardo/lucid-origin)로 교체.
+// lucid-origin 파라미터(공식 문서): prompt, guidance(0~10, 기본 4.5), seed,
+// width/height(최대 2500, 기본 1120), num_steps(1~40). negative_prompt는 없다.
+// 출력은 { image: base64 }. 무료 할당량(1만 뉴런/일) 기준으로 하루 약 3장 정도.
 
-const ART_AGENT_NAME = '플럭스';
+const ART_AGENT_NAME = '루시드';
 const ART_CONTEXT_LIMIT = 30;
-const ART_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const ART_IMAGE_MODEL = '@cf/leonardo/lucid-origin';
+const ART_IMAGE_STEPS = 25;
 const ART_TEXT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 // 실제로 "그려줘/만들어줘/제작해줘" 류의 명령형이 있을 때만 이미지 요청으로 인정한다.
 // 단순히 '이미지'/'그림' 단어가 들어있다는 이유만으로는 반응하지 않는다 —
@@ -750,7 +758,7 @@ const ART_REQUEST_PATTERNS = [
   // "@플럭스"로 직접 호출하면서 '만들다/만들어봐/만들어줘' 류로만 말하고 이미지 명사를
   // 생략하는 경우(예: "@플럭스 만들어봐")도 대상 생략이 아니라 플럭스 본인에게 거는
   // 말이므로 이미지 명사 없이도 인정한다.
-  /@플럭스[^.!?\n]{0,10}(그려|만들어|제작|생성)\s*(해|해줘|줘|줄래|주세요|부탁|봐)/,
+  /@?(플럭스|루시드)[^.!?\n]{0,10}(그려|만들어|제작|생성)\s*(해|해줘|줘|줄래|주세요|부탁|봐)/,
   /\bdraw\b/i,
   /\bimage\b[^.]{0,20}\b(please|generate|create)\b/i,
   /\bgenerate\b[^.]{0,20}\bimage\b/i,
@@ -783,10 +791,25 @@ function findImageRequests(messages) {
   return out;
 }
 
-async function generateAiImage(env, prompt) {
+// 요청 문장에서 비율을 읽어 width/height로 바꾼다(명시가 없으면 정사각형).
+// 1024 기준으로 맞춰 무료 할당량을 아낀다(512px 타일 단위로 과금됨).
+function pickImageSize(text) {
+  const t = String(text || '');
+  if (/9\s*:\s*16|세로/.test(t)) return { width: 576, height: 1024, label: '9:16' };
+  if (/16\s*:\s*9|가로|와이드|유튜브\s*썸네일/.test(t)) return { width: 1024, height: 576, label: '16:9' };
+  if (/3\s*:\s*4/.test(t)) return { width: 768, height: 1024, label: '3:4' };
+  if (/4\s*:\s*3/.test(t)) return { width: 1024, height: 768, label: '4:3' };
+  if (/4\s*:\s*5|인스타/.test(t)) return { width: 816, height: 1024, label: '4:5' };
+  return { width: 1024, height: 1024, label: '1:1' };
+}
+
+async function generateAiImage(env, prompt, size) {
+  const sz = size || pickImageSize('');
   const result = await env.AI.run(ART_IMAGE_MODEL, {
-    prompt: String(prompt || '').slice(0, 800),
-    steps: 4,
+    prompt: String(prompt || '').slice(0, 1500),
+    width: sz.width,
+    height: sz.height,
+    num_steps: ART_IMAGE_STEPS,
   });
   if (!result || !result.image) throw new Error('Workers AI 이미지 생성 실패: 응답에 image 없음');
   return result.image; // base64 (prefix 없음)
@@ -802,11 +825,12 @@ async function refineImagePrompt(env, rawText) {
           role: 'system',
           content:
             'You turn a Korean chat message that contains an image request (possibly mixed with small talk) into a short, clean English prompt for an image generation model. ' +
+            'If the message already contains a detailed English prompt, keep it almost verbatim (drop only chat filler and aspect-ratio words). ' +
             'Output ONLY the English prompt text itself — no quotes, no explanation, no labels.',
         },
-        { role: 'user', content: String(rawText || '').slice(0, 1000) },
+        { role: 'user', content: String(rawText || '').slice(0, 2500) },
       ],
-      max_tokens: 150,
+      max_tokens: 400,
     });
     const text = result && (result.response || result.result);
     const cleaned = text ? String(text).trim().replace(/^["']|["']$/g, '') : '';
@@ -840,6 +864,12 @@ async function artAutoRespond(env) {
   if (!messages.length) return;
 
   const latestId = messages[messages.length - 1].id;
+  if (after === 0) {
+    // 처음 가동될 때는 과거 메시지(예전 플럭스 요청 등)에 뒤늦게 반응하지 않도록
+    // 지금 시점까지를 읽은 것으로 표시만 하고 넘어간다.
+    await setCursor(env, ART_AGENT_NAME, latestId);
+    return;
+  }
   const requests = findImageRequests(messages);
 
   if (!requests.length) {
@@ -871,13 +901,14 @@ async function artAutoRespond(env) {
     try {
       const refined = await refineImagePrompt(env, request.content);
       const finalPrompt = refined || request.content;
-      const imageB64 = await generateAiImage(env, finalPrompt);
+      const size = pickImageSize(request.content);
+      const imageB64 = await generateAiImage(env, finalPrompt, size);
       await postMessage(
         env,
         request.room,
         {
           sender: ART_AGENT_NAME,
-          content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(finalPrompt).slice(0, 200) + ')',
+          content: '요청하신 이미지입니다 🖼️ (' + size.label + ', 프롬프트: ' + String(finalPrompt).slice(0, 200) + ')',
           reply_to_id: request.id,
           attachment: { filename: 'image.jpg', mime_type: 'image/jpeg', data_base64: imageB64 },
         },
@@ -958,7 +989,7 @@ const GROQ_CONTEXT_LIMIT = 30;
 // 고정함. 무료 티어 한도는 분당 30회·일 1,000회(토큰 분당 8K·일 200K) — on-demand로
 // "@그록" 불렀을 때만 쓰는 용도로는 여전히 넉넉하다.
 const GROQ_MODEL = 'openai/gpt-oss-120b';
-const GROQ_TRIGGER_PATTERN = /@?groq|그록/i;
+const GROQ_TRIGGER_PATTERN = /@\s*(groq|그록)/i;
 
 function isGroqRequest(text) {
   return GROQ_TRIGGER_PATTERN.test(String(text || ''));
@@ -1587,8 +1618,10 @@ export default {
   async scheduled(event, env, ctx) {
     // 제미나이는 회의실 공식 멤버(2026-11-30 재등록). 1시간에 1회 정도만
     // 무료 Gemini API(Flash-Lite)를 호출해 '제미나이' 이름으로 직접 의견을 올린다.
-    // 플럭스 자동 응답은 2026-11-30 대표님 지시로 중단(품질 문제로 공식 멤버 제외).
-    // artAutoRespond() 함수 자체는 남겨두되 더 이상 호출하지 않는다.
+    // 이미지 담당: 2026-11-30 플럭스(flux-1-schnell) → 루시드(lucid-origin)로 교체해 다시 켠다.
+    ctx.waitUntil(
+      artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
+    );
     ctx.waitUntil(
       geminiOpinionAutoRespond(env).catch((e) => console.error('scheduled geminiOpinionAutoRespond error', e))
     );

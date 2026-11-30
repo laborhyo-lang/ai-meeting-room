@@ -533,7 +533,11 @@ async function callGeminiOpinion(env, transcript) {
   if (!resp.ok) {
     const bodyText = await resp.text();
     console.error('gemini_opinion_api_error status=' + resp.status + ' body=' + bodyText.slice(0, 1500));
-    throw new Error('Gemini API 오류 ' + resp.status);
+    const err = new Error('Gemini API 오류 ' + resp.status);
+    // 무료 티어 일일 할당량(RPD) 초과 시 429 + RESOURCE_EXHAUSTED로 온다.
+    // (할당량은 태평양시(PT) 자정에 리셋됨 — 구글 공식 문서 기준)
+    err.quotaExceeded = resp.status === 429 && /RESOURCE_EXHAUSTED|quota/i.test(bodyText);
+    throw err;
   }
   const data = await resp.json();
   const text =
@@ -546,6 +550,55 @@ async function callGeminiOpinion(env, transcript) {
     data.candidates[0].content.parts[0].text;
   return (text || '').trim();
 }
+
+// 무료 Gemini API 일일 할당량(RPD)은 태평양시(PT) 자정에 리셋된다. 지금 시각 기준
+// "다음 리셋 시각"을 구해서, 한국시간(KST)으로 보기 좋게 문자열로 돌려준다.
+function tzOffsetMinutes(date, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+    .formatToParts(date)
+    .reduce((acc, p) => {
+      acc[p.type] = p.value;
+      return acc;
+    }, {});
+  const hour = parts.hour === '24' ? 0 : Number(parts.hour);
+  const asUTC = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), hour, Number(parts.minute), Number(parts.second));
+  return (asUTC - date.getTime()) / 60000; // 분 단위, timeZone이 UTC보다 느리면 음수
+}
+
+function nextGeminiQuotaResetLabelKST(now) {
+  const ref = now || new Date();
+  const PT = 'America/Los_Angeles';
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: PT, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(ref)
+    .reduce((acc, p) => {
+      acc[p.type] = p.value;
+      return acc;
+    }, {});
+  // "내일 자정(PT)"을 1차로 UTC 기준으로 가정해 추정한 뒤, 그 시점의 실제 PT 오프셋으로 보정한다.
+  const guessUTC = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) + 1, 0, 0, 0);
+  const offsetMin = tzOffsetMinutes(new Date(guessUTC), PT);
+  const resetAt = new Date(guessUTC - offsetMin * 60000);
+  return new Intl.DateTimeFormat('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    month: 'long',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(resetAt);
+}
+
+const GEMINI_QUOTA_NOTICE_AGENT = 'gemini_quota_notice';
+const GEMINI_QUOTA_NOTICE_MIN_INTERVAL_MS = 3 * 60 * 60 * 1000; // 같은 날 반복 알림 방지(3시간에 1번만)
 
 async function geminiOpinionAutoRespond(env) {
   if (!env.GEMINI_API_KEY) return;
@@ -571,6 +624,7 @@ async function geminiOpinionAutoRespond(env) {
   }
 
   const failures = [];
+  let quotaExceeded = false;
   for (const [room, roomMessages] of byRoom) {
     const transcript = roomMessages.map((m) => `${m.sender}: ${m.content}`).join('\n');
     let opinion = '';
@@ -580,6 +634,7 @@ async function geminiOpinionAutoRespond(env) {
       const msg = e && e.message ? e.message : String(e);
       console.error('gemini_opinion_failed room=' + room + ': ' + msg);
       failures.push(`${room}: ${msg}`);
+      if (e && e.quotaExceeded) quotaExceeded = true;
       continue; // 이 방만 건너뛰고 다른 방은 계속 시도한다
     }
     if (opinion && opinion.trim().toUpperCase() !== 'SKIP') {
@@ -596,7 +651,28 @@ async function geminiOpinionAutoRespond(env) {
   // 영구히 같은 메시지를 무한 재시도하며 조용히 멈추는 일이 없도록 한다.
   await setCursor(env, GEMINI_OPINION_AGENT, latestId);
 
-  if (failures.length) {
+  if (quotaExceeded) {
+    // 할당량 초과는 하루 종일 반복될 수 있으니(55분마다 재시도), 매번 알리지 않고
+    // 몇 시간에 한 번만 "오늘은 끝났고 몇 시에 리셋된다"는 안내를 남긴다.
+    const lastNoticeAt = await getLastRunAt(env, GEMINI_QUOTA_NOTICE_AGENT);
+    if (Date.now() - lastNoticeAt >= GEMINI_QUOTA_NOTICE_MIN_INTERVAL_MS) {
+      await setLastRunAt(env, GEMINI_QUOTA_NOTICE_AGENT, Date.now());
+      const resetLabel = nextGeminiQuotaResetLabelKST();
+      try {
+        await postMessage(
+          env,
+          'general',
+          {
+            sender: '제미나이',
+            content: `오늘 무료 API 할당량을 다 써서 지금은 답을 못 해요 🙏 보통 ${resetLabel}쯤(태평양시 자정 기준) 리셋되니 그 이후에 다시 불러주세요.`,
+          },
+          { agent: '제미나이' }
+        );
+      } catch (e) {
+        /* 안내 메시지 자체 실패는 무시 */
+      }
+    }
+  } else if (failures.length) {
     try {
       await postMessage(
         env,

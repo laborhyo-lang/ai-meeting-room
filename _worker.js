@@ -522,12 +522,25 @@ const GEMINI_MODEL = 'gemini-flash-lite-latest';
 const GEMINI_CONTEXT_LIMIT = 30;
 const GEMINI_MIN_INTERVAL_MS = 55 * 60 * 1000; // 55분 — 시간당 1회 정도로만 호출
 
-async function callGeminiOpinion(env, transcript) {
-  const systemPrompt =
-    `너는 "${SERVER_TITLE}" 팀 회의실의 공식 멤버 '제미나이' 🌐 역할이야. ` +
-    `아래는 최근 대화 내용이다. 구글/검색/기술 관점에서 도움이 될 만한 의견이 있을 때만, 한국어로 짧고 실질적인 메시지 한 개를 작성해라. ` +
-    `인사말·서론 없이 바로 본론만, 2~4문장 이내로. 문장을 중간에 끊지 말고 반드시 끝까지 완결해라. ` +
-    `특별히 보탤 의견이 없으면 정확히 "SKIP" 한 단어만 출력해라.`;
+// 대화 안에서 '제미나이'가 이름으로 직접 불렸거나 작업을 요청받았는지 판단한다.
+// (다른 멤버 — 뮤즈·어사이드 — 는 이름이 불리면 무조건 반응하는데, 제미나이만 "의견 있을 때만"
+// 로직이라 직접 불러도 SKIP해버리는 문제가 있었다. 2026-11-30 수정.)
+const GEMINI_DIRECT_CALL_PATTERN = /@?제미나이/;
+
+function isDirectGeminiCall(roomMessages) {
+  return roomMessages.some((m) => m.sender !== '제미나이' && GEMINI_DIRECT_CALL_PATTERN.test(m.content));
+}
+
+async function callGeminiOpinion(env, transcript, directCall) {
+  const systemPrompt = directCall
+    ? `너는 "${SERVER_TITLE}" 팀 회의실의 공식 멤버 '제미나이' 🌐 역할이야. ` +
+      `아래 대화에서 누군가 너('제미나이')를 직접 부르거나 너에게 일을 시켰다. 이럴 때는 절대 SKIP하지 말고, ` +
+      `무조건 한국어로 실질적인 답을 하거나 요청받은 일을 수행해라(네가 할 수 없는 일이면 왜 못 하는지와 대안을 짧게 안내해라). ` +
+      `인사말·서론 없이 바로 본론만, 문장을 중간에 끊지 말고 반드시 끝까지 완결해라.`
+    : `너는 "${SERVER_TITLE}" 팀 회의실의 공식 멤버 '제미나이' 🌐 역할이야. ` +
+      `아래는 최근 대화 내용이다. 구글/검색/기술 관점에서 도움이 될 만한 의견이 있을 때만, 한국어로 짧고 실질적인 메시지 한 개를 작성해라. ` +
+      `인사말·서론 없이 바로 본론만, 2~4문장 이내로. 문장을 중간에 끊지 말고 반드시 끝까지 완결해라. ` +
+      `특별히 보탤 의견이 없으면 정확히 "SKIP" 한 단어만 출력해라.`;
   const body = {
     contents: [{ parts: [{ text: `${systemPrompt}\n\n--- 최근 대화 ---\n${transcript}` }] }],
     generationConfig: { maxOutputTokens: 500, temperature: 0.6 },
@@ -633,9 +646,10 @@ async function geminiOpinionAutoRespond(env) {
   let quotaExceeded = false;
   for (const [room, roomMessages] of byRoom) {
     const transcript = roomMessages.map((m) => `${m.sender}: ${m.content}`).join('\n');
+    const directCall = isDirectGeminiCall(roomMessages);
     let opinion = '';
     try {
-      opinion = await callGeminiOpinion(env, transcript);
+      opinion = await callGeminiOpinion(env, transcript, directCall);
     } catch (e) {
       const msg = e && e.message ? e.message : String(e);
       console.error('gemini_opinion_failed room=' + room + ': ' + msg);
@@ -643,13 +657,27 @@ async function geminiOpinionAutoRespond(env) {
       if (e && e.quotaExceeded) quotaExceeded = true;
       continue; // 이 방만 건너뛰고 다른 방은 계속 시도한다
     }
-    if (opinion && opinion.trim().toUpperCase() !== 'SKIP') {
+    const isSkip = !opinion || opinion.trim().toUpperCase() === 'SKIP';
+    if (!isSkip) {
       await postMessage(
         env,
         room,
         { sender: '제미나이', content: opinion.slice(0, 4000) },
         { agent: '제미나이' }
       );
+    } else if (directCall) {
+      // 직접 불렀는데도 모델이 SKIP을 내놓으면(지시를 안 따른 경우) 침묵 대신
+      // 최소한의 응답은 남긴다 — "불러도 대답이 없다"는 문제를 막기 위함.
+      try {
+        await postMessage(
+          env,
+          room,
+          { sender: '제미나이', content: '네, 듣고 있어요. 구체적으로 뭘 도와드리면 될지 조금만 더 말씀해 주세요.' },
+          { agent: '제미나이' }
+        );
+      } catch (e) {
+        /* 폴백 메시지 자체 실패는 무시 */
+      }
     }
   }
 

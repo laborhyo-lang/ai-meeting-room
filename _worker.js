@@ -669,7 +669,27 @@ async function geminiOpinionAutoRespond(env) {
       const msg = e && e.message ? e.message : String(e);
       console.error('gemini_opinion_failed room=' + room + ': ' + msg);
       failures.push(`${room}: ${msg}`);
-      if (e && e.quotaExceeded) quotaExceeded = true;
+      if (e && e.quotaExceeded) {
+        quotaExceeded = true;
+        if (directCall) {
+          // 직접 불렀는데 할당량 초과로 실패한 경우, 3시간 공지 주기를 기다리지 않고
+          // 그 방에 바로 "지금은 못 한다 + 몇 시에 풀리는지"를 남긴다 — 불렀는데
+          // 아무 말도 없는 상태를 막기 위함(2026-11-30).
+          try {
+            await postMessage(
+              env,
+              room,
+              {
+                sender: '제미나이',
+                content: `오늘 무료 API 할당량을 다 써서 지금은 답을 못 해요 🙏 보통 ${nextGeminiQuotaResetLabelKST()}쯤(태평양시 자정 기준) 리셋되니 그 이후에 다시 불러주세요.`,
+              },
+              { agent: '제미나이' }
+            );
+          } catch (e2) {
+            /* 안내 메시지 자체 실패는 무시 */
+          }
+        }
+      }
       calledApi = true; // 실패도 호출 시도 자체는 한 것이므로 게이트 타이머 갱신 대상이다
       continue; // 이 방만 건너뛰고 다른 방은 계속 시도한다
     }
@@ -1006,6 +1026,21 @@ async function artAutoRespond(env) {
 // GROQ_API_KEY 시크릿으로 넣으면 바로 동작한다 (wrangler secret put GROQ_API_KEY).
 const GROQ_AGENT_NAME = 'Groq';
 const GROQ_CONTEXT_LIMIT = 30;
+
+// Groq 무료 티어의 일일 한도(RPD/TPD)는 UTC 자정에 리셋된다(공식 문서 기준).
+// 한국시간으로는 오전 9시 — 단, 날짜 경계를 정확히 계산해서 "며칠 몇시"로 보여준다.
+function nextUtcMidnightLabelKST(now) {
+  const ref = now || new Date();
+  const resetAt = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate() + 1, 0, 0, 0));
+  return new Intl.DateTimeFormat('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    month: 'long',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(resetAt);
+}
 // openai/gpt-oss-120b: Groq에서 서빙하는 모델 중 지능 지표(Artificial Analysis
 // Intelligence Index) 1위 — 추론(reasoning) 모델, 컨텍스트 131k. 대표님이 "넉넉한
 // 것 말고 똑똑한 것"을 원하셔서 llama-3.1-8b-instant(빠르지만 가벼움) 대신 이걸로
@@ -1049,7 +1084,18 @@ async function callGroq(env, userText) {
   if (!resp.ok) {
     const bodyText = await resp.text();
     console.error('groq_api_error status=' + resp.status + ' body=' + bodyText.slice(0, 1500));
-    throw new Error('Groq API 오류 ' + resp.status);
+    const err = new Error('Groq API 오류 ' + resp.status);
+    // Groq는 분당(RPM/TPM)·일일(RPD/TPD) 한도를 모두 429로 반환한다. 일일 한도 초과는
+    // 보통 바디에 "Daily"/"daily" 문구가 들어있고, retry-after 헤더(초)도 함께 온다
+    // (분당 한도 초과는 retry-after가 보통 몇 초~1분 내로 짧다). 정확한 구분이 어려우면
+    // 그냥 429 전체를 '할당량/한도 초과'로 안내한다 — 사용자 입장에선 "지금은 안 된다"는
+    // 사실이 중요하지, RPM인지 RPD인지는 부가 정보일 뿐이다.
+    err.quotaExceeded = resp.status === 429;
+    const retryAfterSec = Number(resp.headers.get('retry-after'));
+    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+      err.retryAfterMs = retryAfterSec * 1000;
+    }
+    throw err;
   }
   const data = await resp.json();
   const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
@@ -1081,11 +1127,28 @@ async function groqOnDemandRespond(env) {
     } catch (e) {
       const msg = e && e.message ? e.message : String(e);
       console.error('groq_respond_failed room=' + request.room + ': ' + msg);
+      // 할당량/한도 초과(429)는 "응답 실패"라는 기술적 문구 대신, 제미나이·루시드와
+      // 같은 톤으로 "지금은 못 한다 + 언제 풀리는지"를 분명히 알려준다.
+      let content;
+      if (e && e.quotaExceeded) {
+        const resetLabel =
+          e.retryAfterMs != null
+            ? new Intl.DateTimeFormat('ko-KR', {
+                timeZone: 'Asia/Seoul',
+                hour: 'numeric',
+                minute: '2-digit',
+                hour12: true,
+              }).format(new Date(Date.now() + e.retryAfterMs))
+            : nextUtcMidnightLabelKST();
+        content = `지금 Groq 무료 한도(분당/일일)를 넘어서 잠시 답을 못 하고 있어요 🙏 ${resetLabel} 이후에 다시 불러주세요.`;
+      } else {
+        content = '응답 실패: ' + msg;
+      }
       try {
         await postMessage(
           env,
           request.room,
-          { sender: GROQ_AGENT_NAME, content: ('응답 실패: ' + msg).slice(0, 4000), reply_to_id: request.id },
+          { sender: GROQ_AGENT_NAME, content: content.slice(0, 4000), reply_to_id: request.id },
           { agent: GROQ_AGENT_NAME }
         );
       } catch (e2) {

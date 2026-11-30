@@ -924,9 +924,12 @@ async function artAutoRespond(env) {
 // GROQ_API_KEY 시크릿으로 넣으면 바로 동작한다 (wrangler secret put GROQ_API_KEY).
 const GROQ_AGENT_NAME = 'Groq';
 const GROQ_CONTEXT_LIMIT = 30;
-// llama-3.1-8b-instant: 무료 티어에서 가장 한도가 넉넉함(일 14,400회) — 테스트 단계에
-// 적합. 더 똑똑한 답이 필요하면 openai/gpt-oss-120b(일 1,000회)로 바꿔도 된다.
-const GROQ_MODEL = 'llama-3.1-8b-instant';
+// openai/gpt-oss-120b: Groq에서 서빙하는 모델 중 지능 지표(Artificial Analysis
+// Intelligence Index) 1위 — 추론(reasoning) 모델, 컨텍스트 131k. 대표님이 "넉넉한
+// 것 말고 똑똑한 것"을 원하셔서 llama-3.1-8b-instant(빠르지만 가벼움) 대신 이걸로
+// 고정함. 무료 티어 한도는 분당 30회·일 1,000회(토큰 분당 8K·일 200K) — on-demand로
+// "@그록" 불렀을 때만 쓰는 용도로는 여전히 넉넉하다.
+const GROQ_MODEL = 'openai/gpt-oss-120b';
 const GROQ_TRIGGER_PATTERN = /@?groq|그록/i;
 
 function isGroqRequest(text) {
@@ -952,7 +955,7 @@ async function callGroq(env, userText) {
         },
         { role: 'user', content: String(userText || '').slice(0, 4000) },
       ],
-      max_tokens: 600,
+      max_tokens: 1200, // 추론 모델이라 생각 과정에 토큰을 더 쓸 수 있어 여유를 둠
       temperature: 0.5,
     }),
   });

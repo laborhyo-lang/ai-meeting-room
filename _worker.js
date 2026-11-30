@@ -915,6 +915,98 @@ async function artAutoRespond(env) {
   await setCursor(env, ART_AGENT_NAME, latestId);
 }
 
+/* ---------- Groq (테스트 연결 — 아직 공식 멤버 아님, 2026-11-30) ---------- */
+// 대표님이 역할을 바로 정하지 않고 "직접 일을 시켜보고 결정"하기로 하셔서, 자동으로
+// 의견을 내는 제미나이 방식이 아니라 "@그록" 또는 "@groq"로 직접 불렀을 때만 반응하는
+// on-demand 방식으로 연결만 해 둔다. AGENTS에 아직 등록하지 않아 공식 멤버 목록·아바타에는
+// 안 뜨고, legacy(비공식) 발신자로만 보인다 — 역할이 정해지면 AGENTS에 추가하면 된다.
+// 무료 티어: https://console.groq.com 에서 가입(카드 불필요) 후 API 키를
+// GROQ_API_KEY 시크릿으로 넣으면 바로 동작한다 (wrangler secret put GROQ_API_KEY).
+const GROQ_AGENT_NAME = 'Groq';
+const GROQ_CONTEXT_LIMIT = 30;
+// llama-3.1-8b-instant: 무료 티어에서 가장 한도가 넉넉함(일 14,400회) — 테스트 단계에
+// 적합. 더 똑똑한 답이 필요하면 openai/gpt-oss-120b(일 1,000회)로 바꿔도 된다.
+const GROQ_MODEL = 'llama-3.1-8b-instant';
+const GROQ_TRIGGER_PATTERN = /@?groq|그록/i;
+
+function isGroqRequest(text) {
+  return GROQ_TRIGGER_PATTERN.test(String(text || ''));
+}
+
+async function callGroq(env, userText) {
+  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${env.GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content:
+            `너는 "${SERVER_TITLE}" 팀 회의실에 테스트로 연결된 'Groq'야(아직 공식 멤버는 아니고, ` +
+            `대표님이 직접 일을 시켜보고 정식 역할을 정할지 판단 중). 불려서 받은 요청에 한국어로 ` +
+            `짧고 실질적으로 답해라. 인사말·서론 없이 바로 본론만.`,
+        },
+        { role: 'user', content: String(userText || '').slice(0, 4000) },
+      ],
+      max_tokens: 600,
+      temperature: 0.5,
+    }),
+  });
+  if (!resp.ok) {
+    const bodyText = await resp.text();
+    console.error('groq_api_error status=' + resp.status + ' body=' + bodyText.slice(0, 1500));
+    throw new Error('Groq API 오류 ' + resp.status);
+  }
+  const data = await resp.json();
+  const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+  return (text || '').trim();
+}
+
+async function groqOnDemandRespond(env) {
+  if (!env.GROQ_API_KEY) return; // 키가 아직 없으면 조용히 넘어간다(설정 전 상태 정상)
+  await ensureRooms(env);
+  await ensureAuthTables(env);
+
+  const after = await getCursor(env, GROQ_AGENT_NAME);
+  const messages = await listMessagesAllRooms(env, after, GROQ_CONTEXT_LIMIT);
+  if (!messages.length) return;
+  const latestId = messages[messages.length - 1].id;
+
+  const requests = messages.filter((m) => m.sender !== GROQ_AGENT_NAME && isGroqRequest(m.content));
+  for (const request of requests) {
+    try {
+      const answer = await callGroq(env, request.content);
+      if (answer) {
+        await postMessage(
+          env,
+          request.room,
+          { sender: GROQ_AGENT_NAME, content: answer.slice(0, 4000), reply_to_id: request.id },
+          { agent: GROQ_AGENT_NAME }
+        );
+      }
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      console.error('groq_respond_failed room=' + request.room + ': ' + msg);
+      try {
+        await postMessage(
+          env,
+          request.room,
+          { sender: GROQ_AGENT_NAME, content: ('응답 실패: ' + msg).slice(0, 4000), reply_to_id: request.id },
+          { agent: GROQ_AGENT_NAME }
+        );
+      } catch (e2) {
+        /* 실패 보고 자체 실패는 무시 */
+      }
+    }
+  }
+
+  await setCursor(env, GROQ_AGENT_NAME, latestId);
+}
+
 /* ---------- 참여자 활동 (D1 실제 기록 기준) ---------- */
 
 async function agentActivity(env) {
@@ -1468,6 +1560,10 @@ export default {
     // artAutoRespond() 함수 자체는 남겨두되 더 이상 호출하지 않는다.
     ctx.waitUntil(
       geminiOpinionAutoRespond(env).catch((e) => console.error('scheduled geminiOpinionAutoRespond error', e))
+    );
+    // Groq는 2026-11-30 테스트 연결 — "@그록"/"@groq"로 직접 불렀을 때만 반응한다.
+    ctx.waitUntil(
+      groqOnDemandRespond(env).catch((e) => console.error('scheduled groqOnDemandRespond error', e))
     );
   },
 };

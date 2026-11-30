@@ -773,6 +773,19 @@ async function refineImagePrompt(env, rawText) {
   }
 }
 
+// Workers AI 무료 티어의 일일 할당량(10,000 Neurons/day) 초과 에러인지 판별한다.
+// (Cloudflare 공식 에러 코드 3036 "Account limited" — "daily free allocation of 10,000 neurons")
+// 3040(Out of capacity)처럼 그냥 일시적으로 바쁜 것과는 다르므로 구분해서 처리한다.
+function isWorkersAiQuotaError(e) {
+  const msg = e && e.message ? String(e.message) : String(e || '');
+  return /\b3036\b|daily free allocation/i.test(msg);
+}
+
+const ART_QUOTA_NOTICE_AGENT = 'flux_quota_notice';
+const ART_QUOTA_NOTICE_MIN_INTERVAL_MS = 3 * 60 * 60 * 1000; // 같은 날 반복 알림 방지(3시간에 1번만)
+// Workers AI 무료 할당량은 매일 UTC 자정에 리셋된다 = 한국시간(UTC+9, DST 없음) 오전 9시.
+const ART_QUOTA_RESET_LABEL_KST = '한국시간 오전 9시(UTC 자정 기준)';
+
 // 플럭스는 더 이상 "할 말 없어도 한마디" 잡담을 하지 않는다 — 실제 이미지 요청이
 // (어느 방이든) 있을 때만 움직이고, 그 외엔 조용히 커서만 넘긴다.
 async function artAutoRespond(env) {
@@ -790,7 +803,27 @@ async function artAutoRespond(env) {
     return;
   }
 
+  let quotaExceeded = false;
   for (const request of requests) {
+    if (quotaExceeded) {
+      // 이번 배치에서 이미 할당량 초과를 확인했으면, 추가로 Workers AI를 또 호출해서
+      // 똑같이 실패하는 대신 바로 안내만 남긴다.
+      try {
+        await postMessage(
+          env,
+          request.room,
+          {
+            sender: ART_AGENT_NAME,
+            content: `오늘 무료 이미지 생성 할당량을 다 써서 지금은 만들 수 없어요 🙏 ${ART_QUOTA_RESET_LABEL_KST}에 리셋되니 그 이후에 다시 요청해주세요.`,
+            reply_to_id: request.id,
+          },
+          { agent: ART_AGENT_NAME }
+        );
+      } catch (e2) {
+        /* 안내 메시지 자체 실패는 무시 */
+      }
+      continue;
+    }
     try {
       const refined = await refineImagePrompt(env, request.content);
       const finalPrompt = refined || request.content;
@@ -809,7 +842,25 @@ async function artAutoRespond(env) {
     } catch (e) {
       const msg = e && e.message ? e.message : String(e);
       console.error('art_image_failed room=' + request.room + ': ' + msg);
-      // 이미지 생성 실패도 조용히 묻지 않고 해당 방에 짧게 남긴다(헛소리는 아니고 작업 상태 보고).
+      if (isWorkersAiQuotaError(e)) {
+        quotaExceeded = true;
+        try {
+          await postMessage(
+            env,
+            request.room,
+            {
+              sender: ART_AGENT_NAME,
+              content: `오늘 무료 이미지 생성 할당량을 다 써서 지금은 만들 수 없어요 🙏 ${ART_QUOTA_RESET_LABEL_KST}에 리셋되니 그 이후에 다시 요청해주세요.`,
+              reply_to_id: request.id,
+            },
+            { agent: ART_AGENT_NAME }
+          );
+        } catch (e2) {
+          /* 안내 메시지 자체 실패는 무시 */
+        }
+        continue;
+      }
+      // 할당량 문제가 아닌 다른 실패(일시적 과부하 등)는 기존처럼 원인을 그대로 남긴다.
       try {
         await postMessage(
           env,
@@ -819,6 +870,28 @@ async function artAutoRespond(env) {
         );
       } catch (e2) {
         /* 실패 보고 자체 실패는 무시 */
+      }
+    }
+  }
+
+  if (quotaExceeded) {
+    // general 방에도 한 번 더 — 단, 55분도 아니고 쉴 새 없이 올 수 있는 요청마다 반복되지
+    // 않도록 몇 시간에 한 번만 알린다(개별 요청자에게는 위에서 이미 바로 답했다).
+    const lastNoticeAt = await getLastRunAt(env, ART_QUOTA_NOTICE_AGENT);
+    if (Date.now() - lastNoticeAt >= ART_QUOTA_NOTICE_MIN_INTERVAL_MS) {
+      await setLastRunAt(env, ART_QUOTA_NOTICE_AGENT, Date.now());
+      try {
+        await postMessage(
+          env,
+          'general',
+          {
+            sender: ART_AGENT_NAME,
+            content: `오늘 Workers AI 무료 할당량(1만 뉴런)을 다 써서 이미지 생성을 못 하고 있어요 🙏 ${ART_QUOTA_RESET_LABEL_KST}에 리셋돼요.`,
+          },
+          { agent: ART_AGENT_NAME }
+        );
+      } catch (e) {
+        /* 안내 메시지 자체 실패는 무시 */
       }
     }
   }

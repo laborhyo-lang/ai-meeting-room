@@ -512,7 +512,10 @@ async function setLastRunAt(env, agent, ts) {
 // 남겨서(진단 메시지) 조용히 멈추는 일이 없게 한다.
 
 const GEMINI_OPINION_AGENT = 'gemini_opinion';
-const GEMINI_MODEL = 'gemini-2.5-flash-lite'; // Flash-Lite: 무료 티어 일일 한도가 Flash보다 넉넉함
+// '-latest' 별칭을 쓴다: 특정 버전(예: gemini-2.5-flash-lite)을 하드코딩하면 구글이
+// 해당 모델을 "신규 프로젝트에 더 이상 제공 안 함(404 NOT_FOUND)" 상태로 돌릴 때마다
+// 매번 코드를 고쳐야 한다. 별칭은 그 시점의 최신 Flash-Lite로 자동 리다이렉트된다.
+const GEMINI_MODEL = 'gemini-flash-lite-latest';
 const GEMINI_CONTEXT_LIMIT = 30;
 const GEMINI_MIN_INTERVAL_MS = 55 * 60 * 1000; // 55분 — 시간당 1회 정도로만 호출
 

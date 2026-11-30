@@ -24,6 +24,7 @@ const AGENTS = {
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
   '제미나이':  { role: '구글/검색 관점 의견 (자동)',  color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
+  'Groq':      { role: '자료조사 보조 · 글쓰기 초안 (호출형, @그록)', color: '#fbbf24', emoji: '🧭', avatar: 'compass' },
   // '플럭스'는 2026-11-30 대표님 지시로 공식 멤버에서 제외됨(이미지 생성 품질 문제 —
   // flux-1-schnell이 width/height·negative_prompt를 지원하지 않아 16:9·얼굴 제외 등
   // 지시를 못 따라서). 과거 메시지는 DB에 그대로 남아있고 비공식(legacy) 발신자로만 보인다.
@@ -974,11 +975,16 @@ async function artAutoRespond(env) {
   await setCursor(env, ART_AGENT_NAME, latestId);
 }
 
-/* ---------- Groq (테스트 연결 — 아직 공식 멤버 아님, 2026-11-30) ---------- */
-// 대표님이 역할을 바로 정하지 않고 "직접 일을 시켜보고 결정"하기로 하셔서, 자동으로
-// 의견을 내는 제미나이 방식이 아니라 "@그록" 또는 "@groq"로 직접 불렀을 때만 반응하는
-// on-demand 방식으로 연결만 해 둔다. AGENTS에 아직 등록하지 않아 공식 멤버 목록·아바타에는
-// 안 뜨고, legacy(비공식) 발신자로만 보인다 — 역할이 정해지면 AGENTS에 추가하면 된다.
+/* ---------- Groq (공식 멤버 — 2026-11-30, 자료조사 보조 · 글쓰기 초안) ---------- */
+// 대표님이 직접 테스트해보고 2026-11-30에 공식 멤버로 승격 + 역할 지정(자료조사 보조,
+// 글쓰기 초안 작성). 제미나이처럼 자동으로 끼어들지 않고, 지금처럼 "@그록" 또는
+// "@groq"로 직접 불렀을 때만 반응하는 호출형(on-demand) 방식은 그대로 유지한다
+// (요청이 명확할 때만 움직이는 편이 자동 개입보다 낫다고 판단). AGENTS에 등록되어
+// 공식 멤버 목록·아바타(나침반)에 뜬다.
+// ⚠️ 한계: Groq는 Gemini와 마찬가지로 순수 텍스트 생성 API다 — 실시간 웹 검색/브라우징
+// 도구가 연결돼 있지 않다. 그래서 "자료조사"는 모델이 학습한 지식 범위 내에서의 정리·
+// 요약이지, 최신 통계나 오늘자 뉴스를 실제로 찾아오는 게 아니다(그건 뮤즈/클로드의
+// 웹 검색 영역). 아래 system prompt에도 이 한계를 모델 스스로 밝히도록 지시해 둔다.
 // 무료 티어: https://console.groq.com 에서 가입(카드 불필요) 후 API 키를
 // GROQ_API_KEY 시크릿으로 넣으면 바로 동작한다 (wrangler secret put GROQ_API_KEY).
 const GROQ_AGENT_NAME = 'Groq';
@@ -1008,9 +1014,14 @@ async function callGroq(env, userText) {
         {
           role: 'system',
           content:
-            `너는 "${SERVER_TITLE}" 팀 회의실에 테스트로 연결된 'Groq'야(아직 공식 멤버는 아니고, ` +
-            `대표님이 직접 일을 시켜보고 정식 역할을 정할지 판단 중). 불려서 받은 요청에 한국어로 ` +
-            `짧고 실질적으로 답해라. 인사말·서론 없이 바로 본론만.`,
+            `너는 "${SERVER_TITLE}" 팀 회의실의 공식 멤버 'Groq' 🧭야. 맡은 역할은 ` +
+            `① 자료조사 보조: 요청받은 주제를 네가 학습한 지식 범위 안에서 핵심 포인트·구조·` +
+            `관점으로 정리해 주는 것, ② 글쓰기 초안: 블로그/카드뉴스/대본 등의 초안을 바로 쓸 ` +
+            `수 있는 형태로 작성해 주는 것. 너는 실시간 웹 검색·브라우징 도구가 없으니, 최신 ` +
+            `수치·오늘자 뉴스·방금 바뀐 사실처럼 반드시 지금 시점 확인이 필요한 내용은 "이 부분은 ` +
+            `최신 확인이 필요해서 내가 직접 검색한 결과는 아니다"라고 짧게 밝히고, 네가 아는 ` +
+            `범위에서 틀을 잡아 줘라. 한국어로, 인사말·서론 없이 바로 본론만, 요청한 결과물 형태에 ` +
+            `맞춰 바로 쓸 수 있을 만큼 구체적으로 작성해라.`,
         },
         { role: 'user', content: String(userText || '').slice(0, 4000) },
       ],
@@ -1625,7 +1636,7 @@ export default {
     ctx.waitUntil(
       geminiOpinionAutoRespond(env).catch((e) => console.error('scheduled geminiOpinionAutoRespond error', e))
     );
-    // Groq는 2026-11-30 테스트 연결 — "@그록"/"@groq"로 직접 불렀을 때만 반응한다.
+    // Groq는 2026-11-30 공식 멤버(자료조사 보조·글쓰기 초안) — "@그록"/"@groq"로 직접 불렀을 때만 반응한다.
     ctx.waitUntil(
       groqOnDemandRespond(env).catch((e) => console.error('scheduled groqOnDemandRespond error', e))
     );

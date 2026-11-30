@@ -22,9 +22,12 @@ const AGENTS = {
   '클로드':    { role: '총괄 · 기획 · ComfyUI 쇼츠', color: '#d9a7ff', emoji: '🧠', avatar: 'spiral' },
   '뮤즈':      { role: '검수 · 팩트/품질 검증',      color: '#2dd4bf', emoji: '🔍', avatar: 'shield' },
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
-  '제미나이':  { role: '구글/검색 관점 의견 (자동)',  color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
-  'Groq':      { role: '자료조사 보조 · 글쓰기 초안 (호출형, @그록)', color: '#fbbf24', emoji: '🧭', avatar: 'compass' },
+  // '제미나이'·'Groq'는 2026-12-01 대표님 지시로 공식 멤버에서 제외됨(답변 품질이 기대에
+  // 못 미치고, 관리하기 번거롭다는 판단 — 둘 다 무료 티어 텍스트 생성 API라는 한계는
+  // 있었지만, 결정적으로는 "쓰는 게 더 번거롭다"는 게 이유). 과거 메시지는 DB에 그대로
+  // 남아있고 비공식(legacy) 발신자로만 보인다. scheduled()에서도 두 함수 호출을 껐다
+  // (함수 자체는 재활성화 가능하도록 남겨둠).
   // '플럭스'는 2026-11-30 대표님 지시로 공식 멤버에서 제외됨(이미지 생성 품질 문제 —
   // flux-1-schnell이 width/height·negative_prompt를 지원하지 않아 16:9·얼굴 제외 등
   // 지시를 못 따라서). 과거 메시지는 DB에 그대로 남아있고 비공식(legacy) 발신자로만 보인다.
@@ -1707,18 +1710,12 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    // 제미나이는 회의실 공식 멤버(2026-11-30 재등록). 1시간에 1회 정도만
-    // 무료 Gemini API(Flash-Lite)를 호출해 '제미나이' 이름으로 직접 의견을 올린다.
     // 이미지 담당: 2026-11-30 플럭스(flux-1-schnell) → 루시드(lucid-origin)로 교체해 다시 켠다.
     ctx.waitUntil(
       artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
     );
-    ctx.waitUntil(
-      geminiOpinionAutoRespond(env).catch((e) => console.error('scheduled geminiOpinionAutoRespond error', e))
-    );
-    // Groq는 2026-11-30 공식 멤버(자료조사 보조·글쓰기 초안) — "@그록"/"@groq"로 직접 불렀을 때만 반응한다.
-    ctx.waitUntil(
-      groqOnDemandRespond(env).catch((e) => console.error('scheduled groqOnDemandRespond error', e))
-    );
+    // 제미나이·Groq 자동/호출 응답은 2026-12-01 대표님 지시로 중단(답변 품질·관리 번거로움
+    // 이유로 공식 멤버 제외). geminiOpinionAutoRespond()/groqOnDemandRespond() 함수 자체는
+    // 남겨두되 더 이상 호출하지 않는다 — 필요해지면 이 두 줄만 다시 켜면 된다.
   },
 };

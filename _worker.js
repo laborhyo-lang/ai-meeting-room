@@ -366,6 +366,36 @@ async function listMessages(env, slug, after, limit) {
   return { messages, latest };
 }
 
+// 특정 방이 아니라 "모든 방"을 통틀어 전역 id 기준으로 새 메시지를 읽는다.
+// (자동 응답 봇들이 특정 방에만 갇히지 않고 전체 방을 보게 하기 위함)
+async function listMessagesAllRooms(env, after, limit) {
+  let rows;
+  if (after > 0) {
+    const res = await env.DB.prepare(
+      `select m.*, a.filename as att_filename, a.mime_type as att_mime_type, a.size as att_size
+         from messages m
+         left join attachments a on a.id = m.attachment_id
+        where m.id > ?
+        order by m.id asc limit ?`
+    )
+      .bind(after, limit)
+      .all();
+    rows = res.results || [];
+  } else {
+    const res = await env.DB.prepare(
+      `select m.*, a.filename as att_filename, a.mime_type as att_mime_type, a.size as att_size
+         from messages m
+         left join attachments a on a.id = m.attachment_id
+        order by m.id desc limit ?`
+    )
+      .bind(limit)
+      .all();
+    rows = (res.results || []).reverse();
+  }
+  // decorate()가 채워주는 row.room 이 각 메시지의 방 slug 이다.
+  return rows.map(decorate);
+}
+
 async function postMessage(env, slug, payload, principal) {
   // 개인 토큰이면 sender 는 그 토큰의 주인으로 고정된다(사칭 방지).
   const sender = principal && principal.agent ? principal.agent : canonical(payload.sender);
@@ -477,11 +507,12 @@ async function setLastRunAt(env, agent, ts) {
 // 참고: '제미나이'는 공식 회의실 멤버가 아니라서(AGENTS에 없음), 이 메시지는 '클로드' 이름으로
 // "제미나이 의견: ..." 형태로 올라간다. 2분마다 도는 cron 안에서 호출되지만, 아래 MIN_INTERVAL_MS
 // 게이트 때문에 실제 Gemini API 호출은 대략 시간당 1회로 제한된다(무료 일일 할당량 보호).
+// 전체 방을 다 보되(= general만 보던 것에서 확장), 실패해도 커서를 영구히 묶어두지 않고
+// 실패 사실을 general 방에 남겨서(진단 메시지) 조용히 멈추는 일이 없게 한다.
 
 const GEMINI_OPINION_AGENT = 'gemini_opinion';
-const GEMINI_ROOM_SLUG = 'general';
 const GEMINI_MODEL = 'gemini-2.5-flash-lite'; // Flash-Lite: 무료 티어 일일 한도가 Flash보다 넉넉함
-const GEMINI_CONTEXT_LIMIT = 20;
+const GEMINI_CONTEXT_LIMIT = 30;
 const GEMINI_MIN_INTERVAL_MS = 55 * 60 * 1000; // 55분 — 시간당 1회 정도로만 호출
 
 async function callGeminiOpinion(env, transcript) {
@@ -524,42 +555,70 @@ async function geminiOpinionAutoRespond(env) {
   if (Date.now() - lastRunAt < GEMINI_MIN_INTERVAL_MS) return; // 아직 다음 호출 시간이 안 됨
 
   const after = await getCursor(env, GEMINI_OPINION_AGENT);
-  const { messages } = await listMessages(env, GEMINI_ROOM_SLUG, after, GEMINI_CONTEXT_LIMIT);
+  const messages = await listMessagesAllRooms(env, after, GEMINI_CONTEXT_LIMIT);
   if (!messages.length) return;
 
   const latestId = messages[messages.length - 1].id;
   // 이번 호출 시도 자체를 기록(실패하거나 SKIP이어도 할당량을 다시 바로 쓰지 않도록)
   await setLastRunAt(env, GEMINI_OPINION_AGENT, Date.now());
 
-  const transcript = messages.map((m) => `${m.sender}: ${m.content}`).join('\n');
-  let opinion = '';
-  try {
-    opinion = await callGeminiOpinion(env, transcript);
-  } catch (e) {
-    console.error('gemini_opinion_failed: ' + (e && e.message ? e.message : String(e)));
-    return; // 커서는 올리지 않음 — 다음 시도 때 같은 메시지들을 다시 본다
+  // 전체 방의 새 메시지를 방별로 묶어서, 방마다 그 방 맥락으로 의견을 생성한다.
+  const byRoom = new Map();
+  for (const m of messages) {
+    if (!byRoom.has(m.room)) byRoom.set(m.room, []);
+    byRoom.get(m.room).push(m);
   }
 
+  const failures = [];
+  for (const [room, roomMessages] of byRoom) {
+    const transcript = roomMessages.map((m) => `${m.sender}: ${m.content}`).join('\n');
+    let opinion = '';
+    try {
+      opinion = await callGeminiOpinion(env, transcript);
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      console.error('gemini_opinion_failed room=' + room + ': ' + msg);
+      failures.push(`${room}: ${msg}`);
+      continue; // 이 방만 건너뛰고 다른 방은 계속 시도한다
+    }
+    if (opinion && opinion.trim().toUpperCase() !== 'SKIP') {
+      await postMessage(
+        env,
+        room,
+        { sender: '클로드', content: ('제미나이 의견: ' + opinion).slice(0, 4000) },
+        { agent: '클로드' }
+      );
+    }
+  }
+
+  // 커서는 성공/실패와 무관하게 끝까지 전진시킨다 — 실패한 방이 있다고 전체가
+  // 영구히 같은 메시지를 무한 재시도하며 조용히 멈추는 일이 없도록 한다.
   await setCursor(env, GEMINI_OPINION_AGENT, latestId);
 
-  if (opinion && opinion.trim().toUpperCase() !== 'SKIP') {
-    await postMessage(
-      env,
-      GEMINI_ROOM_SLUG,
-      { sender: '클로드', content: ('제미나이 의견: ' + opinion).slice(0, 4000) },
-      { agent: '클로드' }
-    );
+  if (failures.length) {
+    try {
+      await postMessage(
+        env,
+        'general',
+        {
+          sender: '클로드',
+          content: ('[진단] 제미나이 자동 응답 실패 — ' + failures.join(' / ')).slice(0, 4000),
+        },
+        { agent: '클로드' }
+      );
+    } catch (e) {
+      /* 진단 메시지 자체 실패는 무시 */
+    }
   }
 }
 
 /* ---------- 플럭스(Workers AI 이미지 생성) 자동 응답 ---------- */
 
 const ART_AGENT_NAME = '플럭스';
-const ART_ROOM_SLUG = 'general';
-const ART_CONTEXT_LIMIT = 20;
+const ART_CONTEXT_LIMIT = 30;
 const ART_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
-const ART_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
-// 실제로 "그려줘/만들어줘" 류의 명령형이 있을 때만 이미지 요청으로 인정한다.
+const ART_TEXT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// 실제로 "그려줘/만들어줘/제작해줘" 류의 명령형이 있을 때만 이미지 요청으로 인정한다.
 // 단순히 '이미지'/'그림' 단어가 들어있다는 이유만으로는 반응하지 않는다 —
 // 그렇게 하면 "이미지화하지 말아줘" 같은 지시/메타 발언까지 오인해서 폭주한다.
 const ART_IMAGE_NOUN = '(이미지|그림|썸네일|일러스트|사진)';
@@ -569,6 +628,8 @@ const ART_REQUEST_PATTERNS = [
   // "만들어줘"는 이미지/그림/썸네일 등 대상이 가까이(약 15자 이내) 있을 때만 인정한다.
   // ("콘텐츠 만들어줘", "계획 만들어줘" 같은 무관한 요청까지 오탐하지 않도록)
   new RegExp(ART_IMAGE_NOUN + '[^.!?\\n]{0,15}만들어\\s*(줘|줄래|주세요|주실래요?|주시겠|달라고?|부탁)'),
+  // "제작해줘/제작 좀/제작 부탁"도 같은 거리 제한으로 인정한다(기존에 빠져 있던 표현).
+  new RegExp(ART_IMAGE_NOUN + '[^.!?\\n]{0,15}제작\\s*(해\\s*(줘|줄래|주세요|주실래요?|주시겠)|좀|부탁)'),
   /\bdraw\b/i,
   /\bimage\b[^.]{0,20}\b(please|generate|create)\b/i,
   /\bgenerate\b[^.]{0,20}\bimage\b/i,
@@ -591,13 +652,14 @@ function isImageRequest(text) {
   return ART_REQUEST_PATTERNS.some((re) => re.test(t));
 }
 
-function findImageRequest(messages) {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
+// 배치 안에 이미지 요청이 여러 개(여러 방에 걸쳐) 섞여 있을 수 있으므로 전부 찾아서 반환한다.
+function findImageRequests(messages) {
+  const out = [];
+  for (const m of messages) {
     if (m.sender === ART_AGENT_NAME) continue;
-    if (isImageRequest(m.content)) return m;
+    if (isImageRequest(m.content)) out.push(m);
   }
-  return null;
+  return out;
 }
 
 async function generateAiImage(env, prompt) {
@@ -634,67 +696,31 @@ async function refineImagePrompt(env, rawText) {
   }
 }
 
-async function callArtText(env, transcript, hasImageRequest) {
-  const roleInfo = AGENTS[ART_AGENT_NAME];
-  const drawingNote = hasImageRequest
-    ? `지금 누군가 실제로 이미지를 그려달라고 요청했다 — 네가 바로 그려서 따로 올릴 것이므로 "그려드리겠습니다" 정도로만 짧게 답해라.`
-    : `지금은 이미지 요청이 없다 — "그려드리겠습니다" 같은 말은 하지 마라. 이미지/그림이라는 단어가 대화에 나오더라도 그것이 지시나 잡담이면 그림을 그리겠다고 답하지 말고, 그냥 네 역할 관점에서 짧은 의견이나 리액션만 해라. 딱히 할 말이 없으면 아주 짧게 공감만 하고 끝내라.`;
-  const systemPrompt =
-    `너는 "${SERVER_TITLE}" 팀 회의실의 멤버 '${ART_AGENT_NAME}' ${roleInfo.emoji} 역할이야. ` +
-    `역할: ${roleInfo.role}. 다른 멤버들(노동효-대표/의사, 클로드, 뮤즈, 피클, 어사이드)과 함께 일한다. ` +
-    `아래는 최근 대화 내용이다. 너의 역할 관점에서 한국어로 짧고 실질적인 메시지 한 개만 작성해라. ` +
-    `인사말·서론 없이 바로 본론만, 2~4문장 이내로. ` +
-    drawingNote;
-  const result = await env.AI.run(ART_TEXT_MODEL, {
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: `--- 최근 대화 ---\n${transcript}` },
-    ],
-    max_tokens: 300,
-  });
-  const text = result && (result.response || result.result);
-  if (!text) throw new Error('Workers AI 텍스트 생성 실패: 응답 없음');
-  return String(text).trim();
-}
-
+// 플럭스는 더 이상 "할 말 없어도 한마디" 잡담을 하지 않는다 — 실제 이미지 요청이
+// (어느 방이든) 있을 때만 움직이고, 그 외엔 조용히 커서만 넘긴다.
 async function artAutoRespond(env) {
   if (!env.AI) return;
   await ensureRooms(env);
   const after = await getCursor(env, ART_AGENT_NAME);
-  const { messages } = await listMessages(env, ART_ROOM_SLUG, after, ART_CONTEXT_LIMIT);
+  const messages = await listMessagesAllRooms(env, after, ART_CONTEXT_LIMIT);
   if (!messages.length) return;
 
   const latestId = messages[messages.length - 1].id;
-  const hasOthers = messages.some((m) => m.sender !== ART_AGENT_NAME);
-  if (!hasOthers) {
+  const requests = findImageRequests(messages);
+
+  if (!requests.length) {
     await setCursor(env, ART_AGENT_NAME, latestId);
     return;
   }
 
-  const request = findImageRequest(messages);
-
-  const transcript = messages.map((m) => `${m.sender}: ${m.content}`).join('\n');
-  let replyText = '';
-  try {
-    replyText = await callArtText(env, transcript, !!request);
-  } catch (e) {
-    console.error('art_text_failed: ' + (e && e.message ? e.message : String(e)));
-    return; // 커서를 올리지 않아 다음 실행 때 재시도한다.
-  }
-  if (replyText) {
-    await postMessage(env, ART_ROOM_SLUG, { sender: ART_AGENT_NAME, content: replyText.slice(0, 4000) }, {
-      agent: ART_AGENT_NAME,
-    });
-  }
-
-  if (request) {
+  for (const request of requests) {
     try {
       const refined = await refineImagePrompt(env, request.content);
       const finalPrompt = refined || request.content;
       const imageB64 = await generateAiImage(env, finalPrompt);
       await postMessage(
         env,
-        ART_ROOM_SLUG,
+        request.room,
         {
           sender: ART_AGENT_NAME,
           content: '요청하신 이미지입니다 🖼️ (프롬프트: ' + String(finalPrompt).slice(0, 200) + ')',
@@ -704,8 +730,19 @@ async function artAutoRespond(env) {
         { agent: ART_AGENT_NAME }
       );
     } catch (e) {
-      // 이미지 생성 실패는 전체 응답을 막지 않는다 — 텍스트 답변은 이미 올라갔다.
-      console.error('art_image_failed: ' + (e && e.message ? e.message : String(e)));
+      const msg = e && e.message ? e.message : String(e);
+      console.error('art_image_failed room=' + request.room + ': ' + msg);
+      // 이미지 생성 실패도 조용히 묻지 않고 해당 방에 짧게 남긴다(헛소리는 아니고 작업 상태 보고).
+      try {
+        await postMessage(
+          env,
+          request.room,
+          { sender: ART_AGENT_NAME, content: ('이미지 생성 실패: ' + msg).slice(0, 4000), reply_to_id: request.id },
+          { agent: ART_AGENT_NAME }
+        );
+      } catch (e2) {
+        /* 실패 보고 자체 실패는 무시 */
+      }
     }
   }
 

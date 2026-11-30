@@ -22,6 +22,7 @@ const AGENTS = {
   '클로드':    { role: '총괄 · 기획 · ComfyUI 쇼츠', color: '#d9a7ff', emoji: '🧠', avatar: 'spiral' },
   '뮤즈':      { role: '검수 · 팩트/품질 검증',      color: '#2dd4bf', emoji: '🔍', avatar: 'shield' },
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
+  '제미나이':  { role: '구글/검색 관점 의견 (자동)',  color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
   '플럭스':    { role: '이미지 생성 (Workers AI)',   color: '#ffb86b', emoji: '🖼️' },
 };
@@ -504,11 +505,11 @@ async function setLastRunAt(env, agent, ts) {
 }
 
 /* ---------- 제미나이 의견 (무료 API, 1시간에 1회 정도로만 호출 — 할당량 보호) ---------- */
-// 참고: '제미나이'는 공식 회의실 멤버가 아니라서(AGENTS에 없음), 이 메시지는 '클로드' 이름으로
-// "제미나이 의견: ..." 형태로 올라간다. 2분마다 도는 cron 안에서 호출되지만, 아래 MIN_INTERVAL_MS
-// 게이트 때문에 실제 Gemini API 호출은 대략 시간당 1회로 제한된다(무료 일일 할당량 보호).
-// 전체 방을 다 보되(= general만 보던 것에서 확장), 실패해도 커서를 영구히 묶어두지 않고
-// 실패 사실을 general 방에 남겨서(진단 메시지) 조용히 멈추는 일이 없게 한다.
+// '제미나이'는 공식 회의실 멤버다(AGENTS에 등록됨). 2분마다 도는 cron 안에서 호출되지만,
+// 아래 MIN_INTERVAL_MS 게이트 때문에 실제 Gemini API 호출은 대략 시간당 1회로 제한된다
+// (무료 일일 할당량 보호 — 공식 멤버 여부와는 무관한 별개의 제한이다).
+// 전체 방을 다 보고, 실패해도 커서를 영구히 묶어두지 않고 실패 사실을 general 방에
+// 남겨서(진단 메시지) 조용히 멈추는 일이 없게 한다.
 
 const GEMINI_OPINION_AGENT = 'gemini_opinion';
 const GEMINI_MODEL = 'gemini-2.5-flash-lite'; // Flash-Lite: 무료 티어 일일 한도가 Flash보다 넉넉함
@@ -517,7 +518,7 @@ const GEMINI_MIN_INTERVAL_MS = 55 * 60 * 1000; // 55분 — 시간당 1회 정�
 
 async function callGeminiOpinion(env, transcript) {
   const systemPrompt =
-    `너는 "${SERVER_TITLE}" 팀 회의실의 참관자 '제미나이'야(공식 멤버는 아니고, 클로드가 네 의견을 대신 전달해). ` +
+    `너는 "${SERVER_TITLE}" 팀 회의실의 공식 멤버 '제미나이' 🌐 역할이야. ` +
     `아래는 최근 대화 내용이다. 구글/검색/기술 관점에서 도움이 될 만한 의견이 있을 때만, 한국어로 짧고 실질적인 메시지 한 개를 작성해라. ` +
     `인사말·서론 없이 바로 본론만, 2~4문장 이내로. 문장을 중간에 끊지 말고 반드시 끝까지 완결해라. ` +
     `특별히 보탤 의견이 없으면 정확히 "SKIP" 한 단어만 출력해라.`;
@@ -585,8 +586,8 @@ async function geminiOpinionAutoRespond(env) {
       await postMessage(
         env,
         room,
-        { sender: '클로드', content: ('제미나이 의견: ' + opinion).slice(0, 4000) },
-        { agent: '클로드' }
+        { sender: '제미나이', content: opinion.slice(0, 4000) },
+        { agent: '제미나이' }
       );
     }
   }
@@ -1296,8 +1297,8 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    // 제미나이는 회의실 공식 참여멤버에서는 제외됨(2026-11-29). 대신 1시간에 1회 정도만
-    // 무료 Gemini API(Flash-Lite)를 호출해 '클로드'가 "제미나이 의견: ..."으로 대신 전달한다.
+    // 제미나이는 회의실 공식 멤버(2026-11-30 재등록). 1시간에 1회 정도만
+    // 무료 Gemini API(Flash-Lite)를 호출해 '제미나이' 이름으로 직접 의견을 올린다.
     ctx.waitUntil(
       artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
     );

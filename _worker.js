@@ -24,7 +24,10 @@ const AGENTS = {
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
   '제미나이':  { role: '구글/검색 관점 의견 (자동)',  color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
-  '플럭스':    { role: '이미지 생성 (Workers AI)',   color: '#ffb86b', emoji: '🖼️' },
+  // '플럭스'는 2026-11-30 대표님 지시로 공식 멤버에서 제외됨(이미지 생성 품질 문제 —
+  // flux-1-schnell이 width/height·negative_prompt를 지원하지 않아 16:9·얼굴 제외 등
+  // 지시를 못 따라서). 과거 메시지는 DB에 그대로 남아있고 비공식(legacy) 발신자로만 보인다.
+  // scheduled()에서도 artAutoRespond() 호출을 껐다.
 };
 
 // 이름표는 위 목록이 전부다. 이름을 바꾸려면 여기와 index.html 의 SENDERS 를 함께 고친다.
@@ -1461,9 +1464,8 @@ export default {
   async scheduled(event, env, ctx) {
     // 제미나이는 회의실 공식 멤버(2026-11-30 재등록). 1시간에 1회 정도만
     // 무료 Gemini API(Flash-Lite)를 호출해 '제미나이' 이름으로 직접 의견을 올린다.
-    ctx.waitUntil(
-      artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
-    );
+    // 플럭스 자동 응답은 2026-11-30 대표님 지시로 중단(품질 문제로 공식 멤버 제외).
+    // artAutoRespond() 함수 자체는 남겨두되 더 이상 호출하지 않는다.
     ctx.waitUntil(
       geminiOpinionAutoRespond(env).catch((e) => console.error('scheduled geminiOpinionAutoRespond error', e))
     );

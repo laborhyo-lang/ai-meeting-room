@@ -1,0 +1,49 @@
+name: Post Studio Message
+
+on:
+  workflow_dispatch:
+    inputs:
+      room:
+        description: '방 slug (예: kstoryhub, general, naver-blog, sns-meta, youtube, revenue-ops)'
+        required: true
+        default: 'kstoryhub'
+      content_b64:
+        description: '메시지 내용 (base64 인코딩, 한글/개행 포함 가능)'
+        required: true
+      reply_to_id:
+        description: '답글 대상 메시지 ID (선택)'
+        required: false
+        default: ''
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post message to room
+        env:
+          TOKEN: ${{ secrets.CLAUDE_ROOM_TOKEN }}
+          ROOM: ${{ github.event.inputs.room }}
+          CONTENT_B64: ${{ github.event.inputs.content_b64 }}
+          REPLY_TO: ${{ github.event.inputs.reply_to_id }}
+          BASE_URL: https://fordoctorshiba.laborhyo.workers.dev
+        run: |
+          set -euo pipefail
+          CONTENT=$(printf '%s' "$CONTENT_B64" | base64 -d)
+          BODY=$(jq -n --arg content "$CONTENT" --arg reply "$REPLY_TO" '
+            if ($reply | length) > 0
+            then {content: $content, reply_to_id: ($reply | tonumber)}
+            else {content: $content}
+            end
+          ')
+          HTTP_CODE=$(curl -sS -o response.json -w "%{http_code}" -X POST \
+            "$BASE_URL/api/rooms/$ROOM/messages" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: doctorshiba-gha-relay/1.0" \
+            -d "$BODY")
+          echo "HTTP status: $HTTP_CODE"
+          cat response.json
+          if [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Post failed with status $HTTP_CODE"
+            exit 1
+          fi

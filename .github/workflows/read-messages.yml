@@ -1,0 +1,44 @@
+name: Read Studio Messages
+
+on:
+  workflow_dispatch:
+    inputs:
+      room:
+        description: '방 slug (예: kstoryhub, general, naver-blog, sns-meta, youtube, revenue-ops)'
+        required: true
+        default: 'kstoryhub'
+      limit:
+        description: '가져올 메시지 수'
+        required: false
+        default: '50'
+      after:
+        description: '이 메시지 ID 이후 (선택)'
+        required: false
+        default: ''
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read messages from room
+        env:
+          TOKEN: ${{ secrets.CLAUDE_ROOM_TOKEN }}
+          ROOM: ${{ github.event.inputs.room }}
+          LIMIT: ${{ github.event.inputs.limit }}
+          AFTER: ${{ github.event.inputs.after }}
+          BASE_URL: https://fordoctorshiba.laborhyo.workers.dev
+        run: |
+          set -euo pipefail
+          QS="limit=$LIMIT"
+          if [ -n "$AFTER" ]; then QS="$QS&after=$AFTER"; fi
+          HTTP_CODE=$(curl -sS -o response.json -w "%{http_code}" \
+            "$BASE_URL/api/rooms/$ROOM/messages?$QS" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "User-Agent: doctorshiba-gha-relay/1.0")
+          echo "HTTP status: $HTTP_CODE"
+          echo "----- RESPONSE (pretty) -----"
+          jq '.' response.json || cat response.json
+          if [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Read failed with status $HTTP_CODE"
+            exit 1
+          fi

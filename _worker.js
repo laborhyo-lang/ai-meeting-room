@@ -1166,6 +1166,84 @@ async function groqOnDemandRespond(env) {
   await setCursor(env, GROQ_AGENT_NAME, latestId);
 }
 
+/* ---------- 클로드 호출 (@클로드 → GitHub Actions → Claude Code, Pro 구독) ---------- */
+// 2026-12-11: 누군가 "@클로드"를 부르면 워커가 GitHub Actions 워크플로우
+// (.github/workflows/claude-mention.yml)를 바로 실행시키고, 그 워크플로우가 대표님의
+// Claude Pro 구독(CLAUDE_CODE_OAUTH_TOKEN)으로 Claude Code를 돌려 '클로드' 이름으로 답한다.
+// 유료 API 키는 쓰지 않는다. 사용량은 Pro 한도에서 빠지므로 "@클로드"로 불렀을 때만 돈다.
+//
+// 필요한 Worker Secret / 변수 (없으면 조용히 아무것도 안 한다):
+//   GITHUB_DISPATCH_TOKEN : 이 레포에만 Actions: Read and write 권한이 있는 fine-grained 토큰 (Secret)
+//   GITHUB_REPO           : 선택, 기본 'laborhyo-lang/ai-meeting-room'
+//   GITHUB_REF            : 선택, 기본 'main' (워크플로우 파일이 있는 브랜치)
+
+const CLAUDE_AGENT_NAME = '클로드';
+const CLAUDE_MENTION_PATTERN = /@\s*(클로드|claude)/i;
+const CLAUDE_WORKFLOW_FILE = 'claude-mention.yml';
+const CLAUDE_DISPATCH_PER_MINUTE = 6;
+const CLAUDE_DISPATCH_PER_DAY = 60;
+
+function isClaudeMention(message) {
+  if (!message || !message.content) return false;
+  if (canonical(message.sender) === CLAUDE_AGENT_NAME) return false; // 클로드 자신의 글은 무시(무한 반복 방지)
+  return CLAUDE_MENTION_PATTERN.test(String(message.content));
+}
+
+async function dispatchClaude(env, message) {
+  if (!env.GITHUB_DISPATCH_TOKEN) return { skipped: 'no_token' };
+  if (!isClaudeMention(message)) return { skipped: 'not_mention' };
+
+  // 사용량 보호: 분당·하루 호출 수 제한
+  if (await overLimit(env, 'claude-dispatch:min', CLAUDE_DISPATCH_PER_MINUTE, 60)) return { skipped: 'rate_minute' };
+  if (await overLimit(env, 'claude-dispatch:day', CLAUDE_DISPATCH_PER_DAY, 86400)) {
+    await postClaudeNotice(env, message, '오늘은 회의실에서 저를 부를 수 있는 횟수를 다 썼어요 🙏 내일 다시 불러주세요.');
+    return { skipped: 'rate_day' };
+  }
+
+  const repo = String(env.GITHUB_REPO || 'laborhyo-lang/ai-meeting-room').trim();
+  const ref = String(env.GITHUB_REF || 'main').trim();
+  const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${CLAUDE_WORKFLOW_FILE}/dispatches`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + env.GITHUB_DISPATCH_TOKEN,
+      accept: 'application/vnd.github+json',
+      'x-github-api-version': '2022-11-28',
+      'content-type': 'application/json',
+      'user-agent': 'fordoctorshiba-room/1.0',
+    },
+    // 메시지 내용은 보내지 않는다. 워크플로우가 회의실 API에서 직접 읽는다.
+    body: JSON.stringify({ ref, inputs: { room: String(message.room), message_id: String(message.id) } }),
+  });
+  if (res.status >= 300) {
+    const detail = await res.text().catch(() => '');
+    console.error('claude_dispatch_failed status=' + res.status + ' ' + String(detail).slice(0, 300));
+    await postClaudeNotice(env, message, `지금 저를 깨우는 연결이 안 돼요 (GitHub 응답 ${res.status}). 설정을 확인해 주세요.`);
+    return { error: res.status };
+  }
+  return { ok: true };
+}
+
+async function postClaudeNotice(env, message, content) {
+  try {
+    await postMessage(
+      env,
+      message.room,
+      { sender: CLAUDE_AGENT_NAME, content, reply_to_id: message.id },
+      { agent: CLAUDE_AGENT_NAME }
+    );
+  } catch (e) {
+    /* 안내 실패는 무시 */
+  }
+}
+
+// 메시지 저장 직후 호출한다. 응답을 늦추지 않도록 ctx.waitUntil 로 뒤에서 돈다.
+function afterMessagePosted(env, ctx, message) {
+  if (!env.GITHUB_DISPATCH_TOKEN || !isClaudeMention(message)) return;
+  const p = dispatchClaude(env, message).catch((e) => console.error('claude_dispatch_error', e));
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+  else return p;
+}
+
 /* ---------- 참여자 활동 (D1 실제 기록 기준) ---------- */
 
 async function agentActivity(env) {
@@ -1319,7 +1397,7 @@ function rpcError(id, code, message, data) {
   return { jsonrpc: '2.0', id: id === undefined ? null : id, error };
 }
 
-async function mcpCall(env, name, args, principal) {
+async function mcpCall(env, name, args, principal, ctx) {
   const room = String((args && args.room) || 'general').trim() || 'general';
   const found = await getRoom(env, room);
   if (!found) {
@@ -1346,6 +1424,7 @@ async function mcpCall(env, name, args, principal) {
       principal
     );
     if (out.error) return { content: [{ type: 'text', text: out.error }], isError: true };
+    await afterMessagePosted(env, ctx, out.message);
     return {
       content: [{ type: 'text', text: JSON.stringify({ ok: true, room, message: out.message }, null, 2) }],
     };
@@ -1353,7 +1432,7 @@ async function mcpCall(env, name, args, principal) {
   return { content: [{ type: 'text', text: `알 수 없는 도구입니다: ${name}` }], isError: true };
 }
 
-async function handleMcp(request, env, url) {
+async function handleMcp(request, env, url, ctx) {
   const method = request.method.toUpperCase();
   if (method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
 
@@ -1453,7 +1532,7 @@ async function handleMcp(request, env, url) {
         continue;
       }
       try {
-        const result = await mcpCall(env, name, args, principal);
+        const result = await mcpCall(env, name, args, principal, ctx);
         responses.push(rpcResult(id, result));
       } catch (err) {
         responses.push(rpcError(id, -32603, '도구 실행 중 오류: ' + String(err && err.message ? err.message : err)));
@@ -1531,7 +1610,7 @@ async function adminTokens(request, env, url, method) {
 
 /* ---------- API ---------- */
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const method = request.method.toUpperCase();
 
@@ -1680,6 +1759,7 @@ async function handleApi(request, env, url) {
       }
       const out = await postMessage(env, slug, payload || {}, principal);
       if (out.error) return json({ ok: false, error: 'invalid_request', message: out.error }, out.status || 400);
+      await afterMessagePosted(env, ctx, out.message);
       return json({ ok: true, room, message: out.message }, 201);
     }
 
@@ -1690,19 +1770,19 @@ async function handleApi(request, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
       try {
-        return await handleMcp(request, env, url);
+        return await handleMcp(request, env, url, ctx);
       } catch (err) {
         return json(rpcError(null, -32603, '서버 오류: ' + String(err && err.message ? err.message : err)), 500);
       }
     }
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
       try {
-        return await handleApi(request, env, url);
+        return await handleApi(request, env, url, ctx);
       } catch (err) {
         return json(
           { ok: false, error: 'server_error', message: String(err && err.message ? err.message : err) },

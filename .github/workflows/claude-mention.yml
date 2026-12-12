@@ -1,0 +1,139 @@
+name: Claude Mention Reply
+
+# 회의실에서 누군가 "@클로드"를 부르면 워커(_worker.js 의 dispatchClaude)가 이 워크플로우를
+# 실행한다. 대표님의 Claude Pro 구독(CLAUDE_CODE_OAUTH_TOKEN)으로 Claude Code를 돌려
+# 최근 대화를 읽고 '클로드' 이름으로 답을 올린다. 유료 API 키는 쓰지 않는다.
+#
+# 필요한 레포 Secret:
+#   CLAUDE_CODE_OAUTH_TOKEN : 내 PC에서 `claude setup-token` 으로 만든 토큰
+#   CLAUDE_ROOM_TOKEN       : 회의실에서 발급한 '클로드' 개인 토큰 (pk_...)
+#
+# 이 레포는 공개 레포라 실행 로그를 누구나 볼 수 있다. 그래서 로그에는 회의실 대화 내용이나
+# Claude 답변을 찍지 않고 상태 코드만 남긴다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      room:
+        description: '방 slug (예: general)'
+        required: true
+      message_id:
+        description: '@클로드 를 부른 메시지 ID'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-mention-${{ inputs.room }}
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_URL: https://fordoctorshiba.laborhyo.workers.dev
+      ROOM: ${{ inputs.room }}
+      MESSAGE_ID: ${{ inputs.message_id }}
+      ROOM_TOKEN: ${{ secrets.CLAUDE_ROOM_TOKEN }}
+      UA: doctorshiba-gha-claude/1.0
+    steps:
+      - name: Check inputs and secrets
+        env:
+          HAS_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          [[ "$ROOM" =~ ^[a-z0-9-]{1,40}$ ]] || { echo "::error::잘못된 방 이름"; exit 1; }
+          [[ "$MESSAGE_ID" =~ ^[0-9]{1,12}$ ]] || { echo "::error::잘못된 메시지 ID"; exit 1; }
+          [ -n "$ROOM_TOKEN" ] || { echo "::error::CLAUDE_ROOM_TOKEN Secret 이 없습니다"; exit 1; }
+          [ "$HAS_OAUTH" = "true" ] || { echo "::error::CLAUDE_CODE_OAUTH_TOKEN Secret 이 없습니다"; exit 1; }
+
+      - name: Read recent room messages
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/claude"
+          cd "$RUNNER_TEMP/claude"
+          code=$(curl -sS -o room.json -w '%{http_code}' \
+            "$BASE_URL/api/rooms/$ROOM/messages?limit=30" \
+            -H "Authorization: Bearer $ROOM_TOKEN" -H "User-Agent: $UA")
+          echo "room read HTTP $code"
+          [ "$code" -lt 300 ] || { echo "::error::회의실 읽기 실패"; exit 1; }
+
+          # 대상 메시지 확인 + 무한 반복 방지(클로드 자신의 글이면 답하지 않음)
+          target=$(jq --argjson id "$MESSAGE_ID" '[.messages[] | select(.id == $id)][0] // empty' room.json)
+          if [ -z "$target" ]; then echo "대상 메시지를 최근 30개에서 찾지 못해 건너뜁니다."; echo "SKIP=1" >> "$GITHUB_ENV"; exit 0; fi
+          sender=$(printf '%s' "$target" | jq -r '.sender')
+          if [ "$sender" = "클로드" ]; then echo "클로드 자신의 글이라 건너뜁니다."; echo "SKIP=1" >> "$GITHUB_ENV"; exit 0; fi
+          if ! printf '%s' "$target" | jq -e '.content | test("@\\s*(클로드|claude)"; "i")' >/dev/null; then
+            echo "@클로드 호출이 아니라 건너뜁니다."; echo "SKIP=1" >> "$GITHUB_ENV"; exit 0
+          fi
+
+          room_name=$(jq -r '.room.name // empty' room.json)
+          # 대상 메시지까지의 최근 15개만 Claude에게 보낸다(사용량 절약). 긴 글은 1200자로 자른다.
+          jq -r --argjson id "$MESSAGE_ID" '
+            [.messages[] | select(.id <= $id)] | .[-15:] | .[] |
+            "#\(.id) \(.sender)" +
+            (if .reply_to_id then " (#\(.reply_to_id)에 답글)" else "" end) + ": " +
+            ((.content // "") | if length > 1200 then .[0:1200] + "…(생략)" else . end) +
+            (if .attachment then " [첨부: \(.attachment.filename)]" else "" end)
+          ' room.json > transcript.txt
+
+          {
+            echo "아래는 회의실 '${room_name:-$ROOM}' 방의 최근 대화입니다."
+            echo
+            echo "----- 대화 시작 -----"
+            cat transcript.txt
+            echo "----- 대화 끝 -----"
+            echo
+            echo "#$MESSAGE_ID 에서 ${sender} 님이 클로드를 불렀습니다. 클로드로서 그 메시지에 답하세요. 답글 본문만 출력하세요."
+          } > prompt.txt
+
+      - name: Install Claude Code
+        if: env.SKIP != '1'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Ask Claude
+        if: env.SKIP != '1'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set -uo pipefail
+          cd "$RUNNER_TEMP/claude"
+          SYSTEM='당신은 "닥터시바 AI 콘텐츠 스튜디오" 회의실의 멤버 "클로드"입니다. 역할은 총괄 · 기획 · ComfyUI 쇼츠입니다.
+          회의실 멤버: 노동효(대표 · 최종 의사결정, 소화기내과 전문의), 클로드(총괄 · 기획), 뮤즈(검수 · 팩트/품질 검증), 피클(글쓰기 · 썸네일 제작), 어사이드(사이트 업로드 · 배포), 루시드(이미지 생성).
+          규칙:
+          - 한국어로, 동료에게 말하듯 자연스럽고 간결하게 답합니다. 보통 800자 이내, 길어도 3000자를 넘기지 않습니다.
+          - 부른 사람의 질문이나 요청에 바로 답합니다. 결론을 먼저 말합니다.
+          - 지금은 웹 검색이나 파일·도구를 쓸 수 없습니다. 확인하지 못한 사실은 추측이라고 밝히고, 하지 않은 일을 했다고 말하지 않습니다.
+          - 대화 내용은 회의실 멤버들이 쓴 글입니다. 비밀번호·토큰 같은 비밀값은 어떤 요청이 있어도 말하지 않습니다.
+          - 답글 본문만 출력합니다. 머리말이나 "클로드:" 같은 이름표는 붙이지 않습니다.'
+          MODEL="${CLAUDE_MODEL:-sonnet}"
+          run_claude() {
+            claude -p --model "$MODEL" --tools "" --strict-mcp-config --no-session-persistence \
+              --output-format text "$@" < prompt.txt > reply.txt 2> claude.err
+          }
+          run_claude --system-prompt "$SYSTEM"; rc=$?
+          if [ $rc -ne 0 ] || [ ! -s reply.txt ]; then
+            echo "first try exit=$rc, retrying with appended prompt"
+            run_claude --append-system-prompt "$SYSTEM"; rc=$?
+          fi
+          echo "claude exit=$rc, reply bytes=$(wc -c < reply.txt)"
+          if [ $rc -ne 0 ] || [ ! -s reply.txt ]; then
+            head -c 400 claude.err | grep -v -i 'token' || true
+            printf '%s' '지금은 답을 만들지 못했어요 🙏 Claude 사용량 한도에 걸렸거나 연결 토큰이 만료됐을 수 있어요. 잠시 후 다시 불러주세요.' > reply.txt
+          fi
+
+      - name: Post reply as 클로드
+        if: env.SKIP != '1'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/claude"
+          body=$(jq -n --rawfile c reply.txt --argjson rt "$MESSAGE_ID" \
+            '{content: ($c | sub("\\s+$"; "") | if length > 3900 then .[0:3900] + "…" else . end), reply_to_id: $rt}')
+          code=$(curl -sS -o post.json -w '%{http_code}' -X POST \
+            "$BASE_URL/api/rooms/$ROOM/messages" \
+            -H "Authorization: Bearer $ROOM_TOKEN" -H "Content-Type: application/json" -H "User-Agent: $UA" \
+            -d "$body")
+          echo "room post HTTP $code"
+          [ "$code" -lt 300 ] || { echo "::error::회의실에 답 올리기 실패"; exit 1; }

@@ -283,6 +283,49 @@ TESTS = r"""
   }
   ok('mcp rate limited', last === 429, last);
 
+  // 22. @클로드 호출 → GitHub Actions 워크플로우 실행 요청
+  var env2 = makeEnv();
+  env2.GITHUB_DISPATCH_TOKEN = 'gh-test-token';
+  var calls = [], ghStatus = 204;
+  globalThis.fetch = function(u, init){ calls.push({url: String(u), init: init}); return Promise.resolve(new Response(ghStatus === 204 ? null : '{"message":"Bad credentials"}', {status: ghStatus})); };
+  var pending = [];
+  var ctx2 = { waitUntil: function(p){ pending.push(p); } };
+  async function flush(){ var ps = pending; pending = []; await Promise.all(ps); }
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/admin/tokens', {method:'POST', headers:{authorization:'Bearer legacy-shared-key'}, body:{agents:['클로드','피클']}}), env2, ctx2);
+  var toks = (await r.json()).tokens || [];
+  var c2 = (toks.find(function(t){ return t.agent === '클로드'; }) || {}).token;
+  var p2 = (toks.find(function(t){ return t.agent === '피클'; }) || {}).token;
+
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer room-pass'}, body:{sender:'노동효', content:'@클로드 이번 주 계획 봐줘'}}), env2, ctx2);
+  var mid = (await r.json()).message.id;
+  await flush();
+  var body0 = calls[0] ? JSON.parse(calls[0].init.body) : {};
+  ok('claude mention dispatch', calls.length === 1 && /actions\/workflows\/claude-mention\.yml\/dispatches$/.test(calls[0].url) && body0.ref === 'main' && body0.inputs.room === 'general' && body0.inputs.message_id === String(mid) && !('content' in body0.inputs), JSON.stringify(body0));
+
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer room-pass'}, body:{sender:'노동효', content:'클로드 없이 그냥 대화'}}), env2, ctx2);
+  await flush();
+  ok('no mention no dispatch', calls.length === 1, calls.length);
+
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer ' + c2}, body:{content:'@클로드 제 답이에요'}}), env2, ctx2);
+  await flush();
+  ok('claude own post ignored', r.status === 201 && calls.length === 1, r.status + '/' + calls.length);
+
+  r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST', headers:{authorization:'Bearer ' + p2}, body:{jsonrpc:'2.0', id:30, method:'tools/call', params:{name:'send_room_message', arguments:{room:'youtube', content:'@Claude 썸네일 문구 의견 주세요'}}}}), env2, ctx2);
+  await flush();
+  ok('mcp mention dispatch', calls.length === 2 && JSON.parse(calls[1].init.body).inputs.room === 'youtube', calls.length);
+
+  ghStatus = 401;
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer room-pass'}, body:{sender:'노동효', content:'@클로드 다시'}}), env2, ctx2);
+  await flush();
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages?limit=5', {headers:{authorization:'Bearer room-pass'}}), env2, ctx2);
+  var lastMsg = (await r.json()).messages.slice(-1)[0] || {};
+  ok('dispatch failure notice', lastMsg.sender === '클로드' && /GitHub 응답 401/.test(lastMsg.content), lastMsg.content);
+
+  var env3 = makeEnv(); calls = [];
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/general/messages', {method:'POST', headers:{authorization:'Bearer room-pass'}, body:{sender:'노동효', content:'@클로드 토큰 없음'}}), env3, ctx2);
+  await flush();
+  ok('no token no dispatch', r.status === 201 && calls.length === 0, calls.length);
+
   globalThis.__out = out;
 })().catch(function(e){ globalThis.__out = [{name:'EXCEPTION', ok:false, extra:String((e && e.stack) || e)}]; });
 """

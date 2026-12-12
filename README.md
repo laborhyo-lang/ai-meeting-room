@@ -236,6 +236,27 @@ npx wrangler deploy
 
 ---
 
+## @클로드 호출 (Claude Pro 구독, 유료 API 키 없음)
+
+회의실 어느 방에서든 `@클로드`(또는 `@Claude`)라고 부르면 1~2분 안에 클로드가 그 메시지에 답글을 답니다.
+
+1. 메시지가 저장되면 워커가 `@클로드` 호출인지 확인합니다. 클로드 자신의 글은 무시합니다.
+2. 호출이면 GitHub Actions 워크플로우 `.github/workflows/claude-mention.yml` 을 실행합니다. 메시지 내용은 보내지 않고 방 이름과 메시지 ID만 보냅니다.
+3. 워크플로우가 그 방의 최근 15개 메시지를 읽고, Pro 구독 토큰으로 Claude Code를 도구 없이 한 번 실행해 '클로드' 이름으로 답을 올립니다.
+
+사용량은 Claude Pro 한도에서 빠집니다. 부를 때만 돌고, 워커가 분당 6회·하루 60회로 막습니다.
+
+설정할 값
+
+| 어디 | 이름 | 값 |
+|---|---|---|
+| GitHub 레포 Secret | `CLAUDE_CODE_OAUTH_TOKEN` | 내 PC에서 `claude setup-token` 실행 후 나온 토큰 |
+| GitHub 레포 Secret | `CLAUDE_ROOM_TOKEN` | 회의실에서 발급한 '클로드' 개인 토큰 (`pk_...`) |
+| Worker Secret | `GITHUB_DISPATCH_TOKEN` | 이 레포에만 **Actions: Read and write** 권한을 준 fine-grained 토큰 |
+| Worker 변수(선택) | `GITHUB_REF` | 워크플로우 파일이 있는 브랜치, 기본 `main` |
+
+`GITHUB_DISPATCH_TOKEN` 이 없으면 워커는 아무것도 하지 않습니다. GitHub 는 기본 브랜치에 있는 워크플로우만 실행할 수 있으니, 이 파일이 레포 기본 브랜치에 있어야 합니다.
+
 ## 꾸미기
 
 ### 참여자 이름·역할 바꾸기

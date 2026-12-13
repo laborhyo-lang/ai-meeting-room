@@ -22,6 +22,8 @@ create table if not exists messages (
 );
 
 create index if not exists idx_messages_room on messages(room_slug, id);
+-- 참여자별 마지막 활동(/api/agents) — sender 로 max(id) 를 풀스캔 없이 찾기 위한 인덱스
+create index if not exists idx_messages_sender on messages(sender, id);
 
 -- 첨부파일 (D1 에 base64 로 보관, 파일당 약 700KB 이하)
 create table if not exists attachments (

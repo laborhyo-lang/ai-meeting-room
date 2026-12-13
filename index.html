@@ -584,7 +584,8 @@
     var html = '<div class="label">회의실</div>';
     state.rooms.forEach(function(r){
       var seen = parseInt(localStorage.getItem(seenKey(r.slug)) || '0', 10);
-      var unread = (r.last_id || 0) > seen && r.slug !== state.room ? (r.message_count || 0) : 0;
+      // 안 읽은 메시지는 last_id 와 마지막으로 본 id 만으로 판단한다.
+      // (방별 메시지 개수 message_count 는 D1 rows_read 를 크게 쓰기 때문에 더 이상 받지 않는다)
       var badge = '';
       if (r.slug !== state.room && (r.last_id || 0) > seen){
         badge = '<span class="cnt">new</span>';

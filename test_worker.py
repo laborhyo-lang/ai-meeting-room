@@ -87,6 +87,18 @@ function makeEnv(){
       },
       all: function(){
         var s = norm(sql);
+        // 2026-12-13: 참여자 마지막 활동 — 이름표(AGENTS)별 max(id) 를 seek 하는 형태
+        if (s.indexOf('with names(agent) as') === 0) {
+          var wantCounts = s.indexOf('count(*)') !== -1;
+          return Promise.resolve({results: params.map(function(name){
+            var mine = db.messages.filter(function(m){ return String(m.sender).trim() === name; });
+            var last = null;
+            mine.forEach(function(m){ if (!last || m.id > last.id) last = m; });
+            var row = { agent: name, last_at: last ? last.created_at : null, last_room: last ? last.room_slug : null };
+            if (wantCounts) row.n = mine.length;
+            return row;
+          })});
+        }
         if (s.indexOf('select sender,') === 0 && s.indexOf('group by sender') !== -1) {
           var agg = {};
           db.messages.forEach(function(m){
@@ -96,7 +108,7 @@ function makeEnv(){
           return Promise.resolve({results: Object.keys(agg).map(function(k){return agg[k];})});
         }
         if (s.indexOf('from rooms r') !== -1)
-          return Promise.resolve({results: db.rooms.map(function(r){ return {slug:r.slug, name:r.name, description:r.description, position:r.position, message_count: db.messages.filter(function(m){return m.room_slug===r.slug;}).length, last_id: 0, last_message_at: null}; })});
+          return Promise.resolve({results: db.rooms.map(function(r){ var row = {slug:r.slug, name:r.name, description:r.description, position:r.position, last_id: 0, last_message_at: null}; if (s.indexOf('count(*)') !== -1) row.message_count = db.messages.filter(function(m){return m.room_slug===r.slug;}).length; return row; })});
         if (s.indexOf('where m.room_slug = ? and m.id > ?') !== -1)
           return Promise.resolve({results: db.messages.filter(function(m){return m.room_slug===params[0] && m.id>params[1];}).sort(function(a,b){return a.id-b.id;}).slice(0, params[2] || 50)});
         if (s.indexOf('where m.room_slug = ? order by m.id desc') !== -1)
@@ -199,12 +211,19 @@ TESTS = r"""
   ok('legacy sender passthrough', posted.message.sender === '외부게스트', r.body.slice(0,160));
 
   // 8. /api/agents 활동 — 7명(노동효 + 6인방)
-  r = await __handler.fetch(makeReq('https://x.pages.dev/api/agents', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/agents?counts=1', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
   var ag = JSON.parse(r.body);
   var sel = ag.agents.filter(function(a){return a.name==='피클';})[0];
   var names = ag.agents.map(function(a){return a.name;}).join(',');
   var want = '노동효,클로드,뮤즈,코덱스,피클,제미나이,어사이드';
   ok('agents 7 lineup', r.status===200 && names === want && sel && sel.message_count >= 1 && !!sel.last_activity, names);
+
+  // 8-1. 기본 응답에는 count(*) 를 쓰지 않는다 (D1 rows_read 절약) — ?counts=1 로만 계산
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/agents', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  var ag0 = JSON.parse(r.body);
+  var sel0 = ag0.agents.filter(function(a){return a.name==='피클';})[0] || {};
+  var anyCount0 = ag0.agents.some(function(a){ return 'message_count' in a; });
+  ok('agents 기본 응답 count 없음', r.status===200 && !anyCount0 && !!sel0.last_activity && sel0.last_room === 'general', JSON.stringify(sel0));
 
   // 9. MCP 인증 없음
   r = await __handler.fetch(makeReq('https://x.pages.dev/mcp', {method:'POST'}), env);
@@ -270,6 +289,17 @@ TESTS = r"""
   r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/kstoryhub/messages?limit=10', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
   var kread = JSON.parse(r.body);
   ok('kstoryhub read', r.status === 200 && kread.messages.length === 1 && kread.messages[0].content === 'kstoryhub 글 24 업로드 완료', r.body.slice(0,160));
+
+  // 19-1. 방 목록은 기본으로 방별 count(*) 를 하지 않는다 (rows_read 절약). ?counts=1 이면 예전과 동일
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  var rooms0 = JSON.parse(r.body);
+  var anyCount = (rooms0.rooms || []).some(function(x){ return 'message_count' in x; });
+  var shapeOk = (rooms0.rooms || []).every(function(x){ return 'last_id' in x && 'last_message_at' in x; });
+  ok('rooms 기본 응답 count 없음', r.status === 200 && !anyCount && shapeOk, JSON.stringify((rooms0.rooms || [])[0]));
+  r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms?counts=1', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
+  var rooms1 = JSON.parse(r.body);
+  var cnts = (rooms1.rooms || []).map(function(x){ return x.message_count; });
+  ok('rooms ?counts=1 count 있음', r.status === 200 && cnts.length === 6 && cnts.every(function(c){ return typeof c === 'number'; }) && cnts[0] >= 1, JSON.stringify(cnts));
 
   // 20. 없는 방 → 404
   r = await __handler.fetch(makeReq('https://x.pages.dev/api/rooms/dev/messages?limit=10', {headers:{authorization:'Bearer legacy-shared-key'}}), env);
@@ -356,6 +386,20 @@ out.append({
     "name": "schema.sql = rooms",
     "ok": schema_slugs == worker_slugs,
     "extra": ",".join(schema_slugs) if schema_slugs == worker_slugs else f"schema={schema_slugs} worker={worker_slugs}",
+})
+
+# ---- 2026-12-13 rows_read 최적화: 인덱스가 schema.sql 과 워커 자동 초기화 양쪽에 있어야 한다 ----
+IDX = ("idx_messages_room on messages(room_slug, id)", "idx_messages_sender on messages(sender, id)")
+missing_idx = [s for s in IDX if s not in schema or s not in WORKER]
+out.append({
+    "name": "인덱스 DDL 일치",
+    "ok": not missing_idx,
+    "extra": "schema.sql + 워커 자동 초기화" if not missing_idx else "누락: " + ", ".join(missing_idx),
+})
+out.append({
+    "name": "counts 옵션 문서화",
+    "ok": "wantsCounts" in WORKER and ("?counts=1" in open(os.path.join(BASE, "skill.md"), encoding="utf-8").read()),
+    "extra": "skill.md + /api/rooms · /api/agents",
 })
 
 # ---- 2026-11-28 노동효 님이 확정한 역할 분담이 코드·문서에 그대로 반영됐는지 ----

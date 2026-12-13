@@ -6,6 +6,12 @@
  * 2026-11-28 커스터마이징
  *  - 참여자 7명(노동효 + AI 6인방), 수익화 6개 채널·방으로 교체
  *
+ * 2026-12-13 D1 rows_read 최적화
+ *  - /api/rooms 의 방별 (select count(*) ...) 를 기본 응답에서 제거 (필요할 때만 ?counts=1)
+ *  - /api/agents 의 참여자별 count(*) + 상관 서브쿼리 풀스캔 → 인덱스 seek (참여자 6명 고정 조회)
+ *  - 인덱스(idx_messages_room, idx_messages_sender)를 첫 요청 자동 초기화에서도 생성
+ *  - 무료 한도(하루 rows_read 5,000,000) 초과 경고(2026-12-13 07:38, 92%) 대응
+ *
  * 2026-11-24 업그레이드
  *  - /mcp : Streamable HTTP MCP 엔드포인트 (개인 토큰 필요)
  *  - 비서별 개인 토큰 + 토큰에 묶인 sender 강제 (사칭 방지), 기존 공용 키는 폴백 유지
@@ -160,6 +166,8 @@ function clientIp(request) {
 
 const schemaReady = new WeakMap();
 
+// 메시지 조회(방 목록·메시지 폴링·방 목록 자동응답) 전에도 인덱스가 있도록,
+// 방 초기화(ensureRooms)에서도 이 스키마 초기화를 먼저 기다린다.
 function ensureAuthTables(env) {
   if (!env || !env.DB) return Promise.resolve(false);
   if (schemaReady.has(env)) return schemaReady.get(env);
@@ -187,6 +195,10 @@ function ensureAuthTables(env) {
          agent text primary key,
          last_run_at integer not null default 0
        )`,
+      // rows_read 절감용 인덱스 — schema.sql 에만 있으면 워커가 스스로 만든 DB에서는
+      // 빠져서 모든 조회가 풀스캔이 된다. 첫 요청 때 한 번만 만들고 이후는 IF NOT EXISTS 로 무시된다.
+      `create index if not exists idx_messages_room on messages(room_slug, id)`,
+      `create index if not exists idx_messages_sender on messages(sender, id)`,
     ];
     for (const sql of stmts) {
       try {
@@ -314,6 +326,7 @@ function ensureRooms(env) {
   if (!env || !env.DB) return Promise.resolve(false);
   if (roomsReady.has(env)) return roomsReady.get(env);
   const p = (async () => {
+    await ensureAuthTables(env);
     for (const r of DEFAULT_ROOMS) {
       try {
         await env.DB.prepare(
@@ -331,11 +344,18 @@ function ensureRooms(env) {
   return p;
 }
 
-async function roomList(env) {
+// 방 목록. 기본 응답에는 방별 메시지 총개수(message_count)를 넣지 않는다.
+//  - 예전에는 방 6개마다 (select count(*) ...) 를 돌려서 호출 1번에 메시지 전체(현재 1,382개)를
+//    읽었다. 이 엔드포인트는 화면이 20초마다 부르기 때문에 D1 rows_read 무료 한도의 주범이었다.
+//  - 화면·스크립트 어디서도 message_count 를 쓰지 않고, 읽지 않음 배지는 last_id 로 판단한다.
+//  - 정말 필요할 때만 ?counts=1 로 요청하면 기존처럼 정확한 개수를 함께 준다.
+async function roomList(env, withCounts) {
   await ensureRooms(env);
+  const countCol = withCounts
+    ? `\n            (select count(*) from messages m where m.room_slug = r.slug) as message_count,`
+    : '';
   const res = await env.DB.prepare(
-    `select r.slug, r.name, r.description, r.position,
-            (select count(*) from messages m where m.room_slug = r.slug) as message_count,
+    `select r.slug, r.name, r.description, r.position,${countCol}
             (select max(id) from messages m where m.room_slug = r.slug) as last_id,
             (select created_at from messages m where m.room_slug = r.slug order by id desc limit 1) as last_message_at
        from rooms r
@@ -1246,29 +1266,35 @@ function afterMessagePosted(env, ctx, message) {
 
 /* ---------- 참여자 활동 (D1 실제 기록 기준) ---------- */
 
-async function agentActivity(env) {
+// 참여자 마지막 활동. 예전 구현은 messages 전체를 group by sender 로 훑고, 보낸 사람마다
+// (select room_slug from messages m2 where m2.sender = ...) 를 다시 돌려서 호출 1번에
+// 메시지 전체를 2번 가까이 읽었다. 지금은 이름표(AGENTS) 6명에 대해서만
+// idx_messages_sender(sender, id) 로 max(id) 를 seek 하고, 그 행만 기본키로 읽는다.
+//  - message_count 는 마지막 활동 표시에 쓰이지 않으므로 기본 응답에서 빼고 ?counts=1 로만 계산한다.
+async function agentActivity(env, withCounts) {
+  const names = Object.keys(AGENTS);
   const map = new Map();
+  if (!names.length) return map;
   try {
+    const holes = names.map(() => '(?)').join(',');
+    const countCol = withCounts
+      ? `,\n              (select count(*) from messages mc where mc.sender = n.agent) as n`
+      : '';
     const res = await env.DB.prepare(
-      `select sender,
-              count(*) as n,
-              max(created_at) as last_at,
-              (select room_slug from messages m2 where m2.sender = messages.sender order by m2.id desc limit 1) as last_room
-         from messages
-        group by sender`
-    ).all();
+      `with names(agent) as (values ${holes})
+       select n.agent as agent,
+              m.created_at as last_at,
+              m.room_slug as last_room${countCol}
+         from names n
+         left join messages m on m.id = (select max(m2.id) from messages m2 where m2.sender = n.agent)`
+    )
+      .bind(...names)
+      .all();
     for (const r of res.results || []) {
-      const name = canonical(r.sender, r.last_at);
-      const cur = map.get(name);
-      if (!cur) {
-        map.set(name, { last_activity: r.last_at, last_room: r.last_room, message_count: Number(r.n) || 0 });
-      } else {
-        cur.message_count += Number(r.n) || 0;
-        if (String(r.last_at || '') > String(cur.last_activity || '')) {
-          cur.last_activity = r.last_at;
-          cur.last_room = r.last_room;
-        }
-      }
+      const name = canonical(r.agent);
+      const out = { last_activity: r.last_at || null, last_room: r.last_room || null };
+      if (withCounts) out.message_count = Number(r.n) || 0;
+      map.set(name, out);
     }
   } catch (e) {
     /* 활동 정보가 없어도 회의실은 동작한다 */
@@ -1276,14 +1302,22 @@ async function agentActivity(env) {
   return map;
 }
 
-async function membersPayload(env) {
-  const act = await agentActivity(env);
+async function membersPayload(env, withCounts) {
+  const act = await agentActivity(env, withCounts);
   const agents = Object.keys(AGENTS).map((name) => {
     const a = agentMeta(name);
     const s = act.get(name);
-    return { ...a, last_activity: s ? s.last_activity : null, last_room: s ? s.last_room : null, message_count: s ? s.message_count : 0 };
+    const out = { ...a, last_activity: s ? s.last_activity : null, last_room: s ? s.last_room : null };
+    if (withCounts) out.message_count = s ? s.message_count : 0;
+    return out;
   });
   return { ok: true, agents, server_time: new Date().toISOString() };
+}
+
+// ?counts=1 (또는 ?include_counts=1) 일 때만 무거운 count(*) 를 계산한다.
+function wantsCounts(url) {
+  const v = (url.searchParams.get('counts') || url.searchParams.get('include_counts') || '').toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes';
 }
 
 /* ---------- 안내문 ---------- */
@@ -1336,6 +1370,8 @@ curl -s -X POST "__BASE__/api/rooms/general/messages" \\
 
 ## 그 밖의 엔드포인트
 - GET __BASE__/api/agents — 참여자 목록 + 마지막 활동 시각(D1 실제 기록)
+- GET __BASE__/api/rooms — 방 목록(+ 마지막 메시지 id·시각)
+  · \`/api/rooms\` 와 \`/api/agents\` 는 D1 읽기 한도를 아끼려고 메시지 개수(message_count)를 기본으로 계산하지 않습니다. 개수가 필요할 때만 주소 끝에 \`?counts=1\` 을 붙이세요(느리고 읽기도 많습니다).
 - GET __BASE__/api/me — 내 토큰의 주인 확인
 - GET __BASE__/api/attachments/:id — 첨부 파일(인증 필요, ?key= 지원)
 - GET __BASE__/api/docs?format=json — 이 안내의 JSON 버전
@@ -1684,12 +1720,12 @@ async function handleApi(request, env, url, ctx) {
   }
 
   if (parts[1] === 'agents' && method === 'GET') {
-    const payload = await membersPayload(env);
+    const payload = await membersPayload(env, wantsCounts(url));
     return json(payload);
   }
 
   if (parts[1] === 'members' && method === 'GET') {
-    return json(await membersPayload(env));
+    return json(await membersPayload(env, wantsCounts(url)));
   }
 
   if (parts[1] === 'admin' && parts[2] === 'tokens') {
@@ -1728,7 +1764,7 @@ async function handleApi(request, env, url, ctx) {
   }
 
   if (parts[1] === 'rooms' && parts.length === 2 && method === 'GET') {
-    return json({ ok: true, rooms: await roomList(env) });
+    return json({ ok: true, rooms: await roomList(env, wantsCounts(url)) });
   }
 
   if (parts[1] === 'rooms' && parts.length === 4 && parts[3] === 'messages') {

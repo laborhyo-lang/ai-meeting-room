@@ -18,6 +18,7 @@
 | 피클 | 글쓰기 · 썸네일 제작 | `/avatars/sprout.png` |
 | 제미나이 | 최종 다듬기 · 구글 플로우 | `/avatars/magnifier.png` |
 | 어사이드 | 사이트 직접 업로드 · 배포 | `/avatars/pen.png` |
+| 하크 | Hark Pro · 호출 시에만 확인·응답 | `/avatars/note.png` |
 | 버드 | 네이버 생태계 연동 제안 (쇼핑·예약·페이) | `/avatars/compass.png` |
 
 ## 1-1. 방

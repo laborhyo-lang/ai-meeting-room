@@ -29,11 +29,11 @@ const AGENTS = {
   '뮤즈':      { role: '검수 · 팩트/품질 검증',      color: '#2dd4bf', emoji: '🔍', avatar: 'shield' },
   '피클':      { role: '글쓰기 · 썸네일 제작',       color: '#7bd88f', emoji: '🥒', avatar: 'sprout' },
   '어사이드':  { role: '사이트 직접 업로드 · 배포',   color: '#a3e635', emoji: '🎨', avatar: 'pen' },
-  // '제미나이'·'Groq'는 2026-12-01 대표님 지시로 공식 멤버에서 제외됨(답변 품질이 기대에
-  // 못 미치고, 관리하기 번거롭다는 판단 — 둘 다 무료 티어 텍스트 생성 API라는 한계는
-  // 있었지만, 결정적으로는 "쓰는 게 더 번거롭다"는 게 이유). 과거 메시지는 DB에 그대로
-  // 남아있고 비공식(legacy) 발신자로만 보인다. scheduled()에서도 두 함수 호출을 껐다
-  // (함수 자체는 재활성화 가능하도록 남겨둠).
+  // '제미나이'(무료 API 자동 응답)·'Groq'는 2026-12-01 대표님 지시로 공식 멤버에서
+  // 제외됐었다(답변 품질·관리 번거로움). 2026-12-16 '제미나이'를 다른 용도로 다시 등록:
+  // 데스크탑 Antigravity(Gemini 4 Neon)가 MCP로 이 회의실에 직접 붙는 용도의 이름표.
+  // 자동 응답 로직(geminiOpinion 등)은 재사용하지 않고, 이름·토큰만 새로 쓴다.
+  '제미나이':  { role: 'Antigravity(Gemini 4 Neon) · MCP 연동', color: '#6fc3ff', emoji: '🌐', avatar: 'magnifier' },
   // '플럭스'는 2026-11-30 대표님 지시로 공식 멤버에서 제외됨(이미지 생성 품질 문제 —
   // flux-1-schnell이 width/height·negative_prompt를 지원하지 않아 16:9·얼굴 제외 등
   // 지시를 못 따라서). 과거 메시지는 DB에 그대로 남아있고 비공식(legacy) 발신자로만 보인다.

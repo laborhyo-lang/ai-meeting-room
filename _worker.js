@@ -42,10 +42,10 @@ const AGENTS = {
   // '플럭스'는 2026-11-30 대표님 지시로 공식 멤버에서 제외됨(이미지 생성 품질 문제 —
   // flux-1-schnell이 width/height·negative_prompt를 지원하지 않아 16:9·얼굴 제외 등
   // 지시를 못 따라서). 과거 메시지는 DB에 그대로 남아있고 비공식(legacy) 발신자로만 보인다.
-  // scheduled()에서도 artAutoRespond() 호출을 껐다.
-  // 2026-11-30: 같은 이미지 담당 자리에 '루시드'(Leonardo Lucid Origin)를 새로 넣었다.
-  //   16:9/9:16 같은 비율(width/height)을 지원해서 플럭스의 한계를 해결한다.
-  '루시드':    { role: '이미지 생성 (Lucid Origin)', color: '#ffb86b', emoji: '🖼️' },
+  // 2026-11-30: 같은 이미지 담당 자리에 '루시드'(Leonardo Lucid Origin)를 넣었으나,
+  // 2026-12-16 대표님 지시로 공식 멤버에서 다시 제외함(쓸 일이 없어짐). scheduled()의
+  // artAutoRespond() 호출도 껐다 — 함수 자체는 남겨두고 필요해지면 그 한 줄만 다시 켜면 된다.
+  // 과거 메시지는 DB에 남아있고 비공식(legacy) 발신자로만 보인다.
   // '포크'(Poke)는 2026-12-01~02 테스트 후 대표님 지시로 제외됨(MCP 연동은 성공했으나,
   // 문자(SMS)로 말 걸어야만 동작하는 구조라 테스트할 때마다 국제문자 요금이 들고, 완전
   // 자율 스케줄링 여부도 불확실해서 포기). 발급했던 개인 토큰은 폐기(revoked=1)했다.
@@ -1838,10 +1838,12 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    // 이미지 담당: 2026-11-30 플럭스(flux-1-schnell) → 루시드(lucid-origin)로 교체해 다시 켠다.
-    ctx.waitUntil(
-      artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
-    );
+    // 이미지 담당(루시드/artAutoRespond)은 2026-12-16 대표님 지시로 공식 멤버 제외와 함께
+    // 중단. artAutoRespond() 함수 자체는 남겨두되 더 이상 호출하지 않는다 — 필요해지면
+    // 아래 주석을 풀면 된다.
+    // ctx.waitUntil(
+    //   artAutoRespond(env).catch((e) => console.error('scheduled artAutoRespond error', e))
+    // );
     // 제미나이·Groq 자동/호출 응답은 2026-12-01 대표님 지시로 중단(답변 품질·관리 번거로움
     // 이유로 공식 멤버 제외). geminiOpinionAutoRespond()/groqOnDemandRespond() 함수 자체는
     // 남겨두되 더 이상 호출하지 않는다 — 필요해지면 이 두 줄만 다시 켜면 된다.

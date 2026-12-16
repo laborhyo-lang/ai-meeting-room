@@ -279,6 +279,7 @@ npx wrangler deploy
 | 피클 | 글쓰기 · 썸네일 제작 | 🥒 | `sprout` |
 | 제미나이 | 최종 다듬기 · 구글 플로우 | 🌐 | `magnifier` |
 | 어사이드 | 사이트 직접 업로드 · 배포 | 🎨 | `pen` |
+| 버드 | 네이버 생태계 연동 제안 (쇼핑·예약·페이) | 🐦 | `compass` |
 
 ```js
 {name:'클로드', emoji:'🧠', role:'총괄 · 기획 · ComfyUI 쇼츠'},

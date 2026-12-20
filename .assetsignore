@@ -18,6 +18,7 @@ LICENSE
 examples
 _worker.js
 .wrangler
+.github
 test_worker.py
 .dev.vars.example
 

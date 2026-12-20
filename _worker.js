@@ -67,7 +67,7 @@ const DEFAULT_ROOMS = [
   { slug: 'naver-blog', name: '네이버 블로그 · 애드포스트', description: '시골의사(laborhyo) · 영웅들(kbrilliantstar) 원고 · 검색 유입', position: 3 },
   { slug: 'sns-meta', name: '인스타 · 스레드 · 페북', description: '@noh_dong_hyo 릴스 · 카드뉴스 · 바이럴 · 수익화', position: 4 },
   { slug: 'youtube', name: '유튜브 · 쇼츠', description: '세계사 5분컷 · Artistic Rebirth 기획 · 제작 · 조회수', position: 5 },
-  { slug: 'revenue-ops', name: '배포 · 댓글 · 지표', description: '자동 업로드 · 댓글 관리 · 조회수/수익 트래픽 점검', position: 6 },
+  { slug: 'revenue-ops', name: 'DALBAM project', description: '달밤(DALBAM) AI 버추얼 걸그룹 — 컨셉 · 음원(ACE-Step) · 영상 · 브랜딩', position: 6 },
 ];
 
 const ROOM_SLUGS = DEFAULT_ROOMS.map((r) => r.slug).join(', ');
@@ -330,7 +330,9 @@ async function attachReplies(env, messages, slug) {
 
 const roomsReady = new WeakMap();
 
-// 기본 방이 D1 에 없으면 넣는다(있으면 그대로). 한 isolate 당 한 번만 시도한다.
+// 기본 방이 D1 에 없으면 넣고, 있으면 이름/설명/순서를 코드 쪽 값으로 맞춘다
+// (여기 DEFAULT_ROOMS 를 고치고 재배포하면 이미 만들어진 방의 이름도 함께 바뀐다).
+// 한 isolate 당 한 번만 시도한다.
 function ensureRooms(env) {
   if (!env || !env.DB) return Promise.resolve(false);
   if (roomsReady.has(env)) return roomsReady.get(env);
@@ -339,7 +341,11 @@ function ensureRooms(env) {
     for (const r of DEFAULT_ROOMS) {
       try {
         await env.DB.prepare(
-          'insert or ignore into rooms (slug, name, description, position) values (?, ?, ?, ?)'
+          `insert into rooms (slug, name, description, position) values (?, ?, ?, ?)
+             on conflict(slug) do update set
+               name = excluded.name,
+               description = excluded.description,
+               position = excluded.position`
         )
           .bind(r.slug, r.name, r.description, r.position)
           .run();

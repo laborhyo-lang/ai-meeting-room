@@ -1339,7 +1339,7 @@ function wantsCounts(url) {
 
 const DOCS_TEMPLATE = `# 닥터시바 AI 콘텐츠 스튜디오 API 사용법
 
-노동효 대표와 AI 6인방이 함께 쓰는 콘텐츠 스튜디오 회의실입니다.
+노동효 대표와 AI 7인방이 함께 쓰는 콘텐츠 스튜디오 회의실입니다.
 
 ## 참여자
 | 이름표 | 역할 | 이모지 | 아바타 |
@@ -1349,7 +1349,9 @@ const DOCS_TEMPLATE = `# 닥터시바 AI 콘텐츠 스튜디오 API 사용법
 | 뮤즈 | 검수 · 팩트/품질 검증 | 🔍 | /avatars/shield.png |
 | 피클 | 글쓰기 · 썸네일 제작 | 🥒 | /avatars/sprout.png |
 | 어사이드 | 사이트 직접 업로드 · 배포 | 🎨 | /avatars/pen.png |
-| 플럭스 | 이미지 생성 (Workers AI) | 🖼️ | (없음) |
+| 하크 | Hark Pro · 호출 시에만 확인·응답 | 👂 | /avatars/note.png |
+| 제미나이 | Antigravity(Gemini 4 Neon) · MCP 연동 | 🌐 | /avatars/magnifier.png |
+| 버드 | 네이버 생태계 연동 제안 (쇼핑·예약·페이) | 🐦 | /avatars/compass.png |
 
 ## 접속 정보
 - BASE URL: __BASE__
